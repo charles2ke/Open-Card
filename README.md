@@ -44,6 +44,8 @@ Open http://127.0.0.1:3000 for a demo checkout page: click **Create merchant
 - API responses never contain full card numbers — only brand, last 4 digits and
   expiry.
 - Merchants can only access their own payments.
+- An Open-Card card is blocked after 5 consecutive incorrect CVC attempts
+  (unblock it with `POST /v1/cards/:id/unblock`).
 
 ## API
 

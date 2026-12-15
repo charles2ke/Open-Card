@@ -101,6 +101,20 @@ test('issuer declines: insufficient funds, wrong CVC, blocked card, currency mis
   assert.equal(gateway.getCard(issued.id).balance, 100);
 });
 
+test('repeated wrong CVCs block an Open-Card card', () => {
+  const { gateway, merchant, issued, cardDetails } = setup();
+  const wrongCvc = String((Number(issued.cvc) + 1) % 1000).padStart(3, '0');
+  for (let i = 0; i < 5; i += 1) {
+    const p = gateway.createPayment(merchant, { amount: 100, currency: 'USD', card: { ...cardDetails, cvc: wrongCvc } });
+    assert.equal(p.failureCode, 'incorrect_cvc');
+  }
+  assert.equal(gateway.getCard(issued.id).status, 'blocked');
+  const p = gateway.createPayment(merchant, { amount: 100, currency: 'USD', card: cardDetails });
+  assert.equal(p.failureCode, 'card_blocked');
+  gateway.setCardStatus(issued.id, 'active');
+  assert.equal(gateway.createPayment(merchant, { amount: 100, currency: 'USD', card: cardDetails }).status, 'captured');
+});
+
 test('unknown Open-Card numbers are declined', () => {
   const { gateway, merchant } = setup();
   const p = gateway.createPayment(merchant, {

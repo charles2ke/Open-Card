@@ -8,6 +8,7 @@ const SUPPORTED_CURRENCIES = ['USD', 'EUR', 'GBP', 'KES', 'NGN', 'ZAR'];
 const MAX_AMOUNT = 99999999; // in minor units (e.g. cents)
 const TOKEN_TTL_MS = 15 * 60 * 1000;
 const CARD_VALIDITY_YEARS = 4;
+const MAX_FAILED_CVC_ATTEMPTS = 5;
 
 // Test card numbers for the simulated external networks (Visa, Mastercard,
 // Amex, Discover). Any other valid number on those networks is approved.
@@ -145,6 +146,7 @@ class Gateway {
       posted: 0,
       holds: new Map(),
       status: 'active',
+      failedCvcAttempts: 0,
       createdAt: today.toISOString(),
     };
     this.accounts.set(account.id, account);
@@ -167,6 +169,7 @@ class Gateway {
     const account = this.accounts.get(cardId);
     if (!account) throw new GatewayError(404, 'not_found', 'No such card.');
     account.status = status;
+    if (status === 'active') account.failedCvcAttempts = 0;
     return this.publicAccount(account);
   }
 
@@ -259,8 +262,12 @@ class Gateway {
     }
     const cvcHash = this.vault.hmac(`${fingerprint}:${source.cvc}`);
     if (!crypto.timingSafeEqual(Buffer.from(cvcHash), Buffer.from(account.cvcHash))) {
+      // Block the card after repeated wrong CVCs to stop brute-force guessing.
+      account.failedCvcAttempts += 1;
+      if (account.failedCvcAttempts >= MAX_FAILED_CVC_ATTEMPTS) account.status = 'blocked';
       return { approved: false, code: 'incorrect_cvc' };
     }
+    account.failedCvcAttempts = 0;
     if (account.currency !== currency) return { approved: false, code: 'currency_not_supported' };
     if (this.publicAccount(account).available < amount) {
       return { approved: false, code: 'insufficient_funds' };
