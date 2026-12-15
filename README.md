@@ -1,2 +1,102 @@
 # Open-Card
 Payment Gateway
+
+Open-Card is an open-source payment gateway and card network, modelled on
+how networks such as Visa and Mastercard work. **v0 is a sandbox**: all data
+is held in memory, no real money moves, and it is not PCI-DSS certified — do
+not use it with real card details.
+
+It plays every role in a card payment:
+
+| Role | What Open-Card does |
+| --- | --- |
+| **Gateway / acquirer** | Merchants authenticate with an API key and create, capture, void and refund payments. |
+| **Card network** | Validates cards (Luhn, brand, expiry, CVC) and routes authorizations to the right issuer. |
+| **Issuer** | Issues Open-Card cards (`99xx xxxx xxxx xxxx`) with a credit limit, places authorization holds and posts transactions. |
+| **External networks (simulated)** | Visa, Mastercard, Amex and Discover numbers are approved, except for the [test decline cards](#test-cards). |
+
+## Quick start
+
+Requires Node.js 18+ — there are no dependencies to install.
+
+```bash
+npm start   # http://127.0.0.1:3000 (override with PORT / HOST)
+npm test
+```
+
+Open http://127.0.0.1:3000 for a demo checkout page: click **Create merchant
+& issue card**, then **Pay**.
+
+### Configuration
+
+| Variable | Description |
+| --- | --- |
+| `PORT` / `HOST` | Listen address (default `127.0.0.1:3000`). |
+| `OPEN_CARD_VAULT_KEY` | 64 hex characters (32 bytes) used to encrypt card data and hash secrets. If unset, a random key is generated on every start. |
+
+## Security model
+
+- Card numbers in tokens are encrypted with AES-256-GCM and are erased as soon
+  as the (single-use, 15-minute) token is charged.
+- Issued card numbers, CVCs and merchant API keys are stored only as keyed
+  HMAC-SHA256 hashes; the full number, CVC and API key are returned **once**,
+  at creation.
+- API responses never contain full card numbers — only brand, last 4 digits and
+  expiry.
+- Merchants can only access their own payments.
+
+## API
+
+All request and response bodies are JSON. Amounts are integers in minor units
+(e.g. `2500` = 25.00). Supported currencies: `USD`, `EUR`, `GBP`, `KES`,
+`NGN`, `ZAR`. Merchant endpoints require `Authorization: Bearer <api_key>`.
+
+| Method & path | Auth | Description |
+| --- | --- | --- |
+| `GET /health` | – | Health check. |
+| `POST /v1/merchants` | – | `{ name }` → `{ merchant, apiKey }`. |
+| `POST /v1/cards` | – | Issue an Open-Card: `{ holderName, creditLimit?, currency? }` → card incl. `number` and `cvc` (shown once). |
+| `GET /v1/cards/:id` | – | Card status, balance, holds and available credit. |
+| `POST /v1/cards/:id/block` / `unblock` | – | Block or unblock a card. |
+| `POST /v1/tokens` | – | Tokenize a card: `{ number, expMonth, expYear, cvc }` → `{ id: "tok_…" }`. |
+| `POST /v1/payments` | merchant | `{ amount, currency, token \| card, capture?, description? }`. Optional `Idempotency-Key` header. Returns `201`, or `402` if declined. |
+| `GET /v1/payments` | merchant | List the merchant's payments. |
+| `GET /v1/payments/:id` | merchant | Retrieve a payment. |
+| `POST /v1/payments/:id/capture` | merchant | Capture an authorized payment: `{ amount? }` (partial capture releases the rest). |
+| `POST /v1/payments/:id/void` | merchant | Cancel an authorization and release the hold. |
+| `POST /v1/payments/:id/refunds` | merchant | Refund all or part of a captured payment: `{ amount?, reason? }`. |
+| `GET /v1/balance` | merchant | Captured, refunded and net totals per currency. |
+
+Payment statuses: `authorized`, `captured`, `partially_refunded`, `refunded`,
+`voided`, `declined`. Decline codes: `card_declined`, `insufficient_funds`,
+`incorrect_cvc`, `card_blocked`, `currency_not_supported`.
+
+Errors use the format `{ "error": { "code": "...", "message": "..." } }`.
+
+### Example
+
+```bash
+KEY=$(curl -s localhost:3000/v1/merchants -H 'Content-Type: application/json' \
+  -d '{"name":"My Shop"}' | node -pe 'JSON.parse(fs.readFileSync(0)).apiKey')
+
+curl -s localhost:3000/v1/payments -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: order-42' \
+  -d '{"amount":2500,"currency":"USD","card":{"number":"4242424242424242","expMonth":12,"expYear":2030,"cvc":"123"}}'
+```
+
+### Test cards
+
+| Number | Result on the simulated external networks |
+| --- | --- |
+| `4242 4242 4242 4242`, `5555 5555 5555 4444` | Approved |
+| `4000 0000 0000 0002` | `card_declined` |
+| `4000 0000 0000 9995` | `insufficient_funds` |
+| `4000 0000 0000 0127` | `incorrect_cvc` |
+| `5100 0000 0000 0016` | `card_declined` |
+
+Open-Card (`99…`) numbers are authorized by the built-in issuer against the
+card's real CVC, expiry, status, currency and available credit.
+
+## License
+
+AGPL-3.0 — see [LICENSE](LICENSE).

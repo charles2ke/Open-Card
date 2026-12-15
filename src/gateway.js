@@ -1,0 +1,441 @@
+'use strict';
+
+const crypto = require('crypto');
+const card = require('./card');
+const { Vault } = require('./vault');
+
+const SUPPORTED_CURRENCIES = ['USD', 'EUR', 'GBP', 'KES', 'NGN', 'ZAR'];
+const MAX_AMOUNT = 99999999; // in minor units (e.g. cents)
+const TOKEN_TTL_MS = 15 * 60 * 1000;
+const CARD_VALIDITY_YEARS = 4;
+
+// Test card numbers for the simulated external networks (Visa, Mastercard,
+// Amex, Discover). Any other valid number on those networks is approved.
+const EXTERNAL_TEST_DECLINES = {
+  '4000000000000002': 'card_declined',
+  '4000000000009995': 'insufficient_funds',
+  '4000000000000127': 'incorrect_cvc',
+  '5100000000000016': 'card_declined',
+};
+
+const DECLINE_MESSAGES = {
+  card_declined: 'The card was declined.',
+  insufficient_funds: 'The card has insufficient funds.',
+  incorrect_cvc: 'The security code is incorrect.',
+  expired_card: 'The card has expired.',
+  card_blocked: 'The card has been blocked by the issuer.',
+  currency_not_supported: 'The card does not support this currency.',
+};
+
+class GatewayError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.name = 'GatewayError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function newId(prefix) {
+  return `${prefix}_${crypto.randomBytes(12).toString('hex')}`;
+}
+
+function requireAmount(amount, field = 'amount') {
+  if (!Number.isInteger(amount) || amount <= 0 || amount > MAX_AMOUNT) {
+    throw new GatewayError(
+      400,
+      'invalid_amount',
+      `${field} must be a positive integer in minor units no greater than ${MAX_AMOUNT}.`,
+    );
+  }
+  return amount;
+}
+
+function requireCurrency(currency) {
+  const upper = typeof currency === 'string' ? currency.toUpperCase() : '';
+  if (!SUPPORTED_CURRENCIES.includes(upper)) {
+    throw new GatewayError(
+      400,
+      'invalid_currency',
+      `currency must be one of ${SUPPORTED_CURRENCIES.join(', ')}.`,
+    );
+  }
+  return upper;
+}
+
+function optionalString(value, field, max = 255) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string' || value.length > max) {
+    throw new GatewayError(400, 'invalid_request', `${field} must be a string of at most ${max} characters.`);
+  }
+  return value;
+}
+
+// In-memory payment gateway. It acts as:
+//  * the acquirer/gateway that merchants call to take payments,
+//  * the Open-Card network and issuer for cards in the "99" range,
+//  * a simulator for external networks (Visa, Mastercard, Amex, Discover).
+class Gateway {
+  constructor({ vault = new Vault(), now = () => new Date() } = {}) {
+    this.vault = vault;
+    this.now = now;
+    this.merchants = new Map();
+    this.apiKeyIndex = new Map();
+    this.accounts = new Map(); // Open-Card issuer accounts by id
+    this.accountsByFingerprint = new Map();
+    this.tokens = new Map();
+    this.payments = new Map();
+    this.idempotency = new Map();
+  }
+
+  // ---- Merchants -------------------------------------------------------
+
+  createMerchant({ name } = {}) {
+    if (typeof name !== 'string' || !name.trim() || name.length > 100) {
+      throw new GatewayError(400, 'invalid_request', 'name is required (max 100 characters).');
+    }
+    const merchant = { id: newId('mer'), name: name.trim(), createdAt: this.now().toISOString() };
+    const apiKey = `sk_test_${crypto.randomBytes(24).toString('hex')}`;
+    this.merchants.set(merchant.id, merchant);
+    this.apiKeyIndex.set(this.vault.hmac(apiKey), merchant.id);
+    return { merchant: { object: 'merchant', ...merchant }, apiKey };
+  }
+
+  authenticate(apiKey) {
+    const merchantId = typeof apiKey === 'string' ? this.apiKeyIndex.get(this.vault.hmac(apiKey)) : undefined;
+    if (!merchantId) {
+      throw new GatewayError(401, 'unauthorized', 'A valid API key is required.');
+    }
+    return this.merchants.get(merchantId);
+  }
+
+  // ---- Open-Card issuing -----------------------------------------------
+
+  issueCard({ holderName, creditLimit = 100000, currency = 'USD' } = {}) {
+    if (typeof holderName !== 'string' || !holderName.trim() || holderName.length > 100) {
+      throw new GatewayError(400, 'invalid_request', 'holderName is required (max 100 characters).');
+    }
+    requireAmount(creditLimit, 'creditLimit');
+    const cur = requireCurrency(currency);
+
+    let number;
+    let fingerprint;
+    do {
+      let partial = card.OPEN_CARD_IIN;
+      while (partial.length < 15) partial += String(crypto.randomInt(10));
+      number = partial + card.luhnCheckDigit(partial);
+      fingerprint = this.vault.hmac(number);
+    } while (this.accountsByFingerprint.has(fingerprint));
+
+    const cvc = String(crypto.randomInt(1000)).padStart(3, '0');
+    const today = this.now();
+    const expMonth = today.getUTCMonth() + 1;
+    const expYear = today.getUTCFullYear() + CARD_VALIDITY_YEARS;
+
+    const account = {
+      id: newId('card'),
+      fingerprint,
+      last4: number.slice(-4),
+      expMonth,
+      expYear,
+      cvcHash: this.vault.hmac(`${fingerprint}:${cvc}`),
+      holderName: holderName.trim(),
+      currency: cur,
+      creditLimit,
+      posted: 0,
+      holds: new Map(),
+      status: 'active',
+      createdAt: today.toISOString(),
+    };
+    this.accounts.set(account.id, account);
+    this.accountsByFingerprint.set(fingerprint, account);
+
+    // The full number and CVC are only ever returned here, once.
+    return { ...this.publicAccount(account), number, cvc };
+  }
+
+  getCard(cardId) {
+    const account = this.accounts.get(cardId);
+    if (!account) throw new GatewayError(404, 'not_found', 'No such card.');
+    return this.publicAccount(account);
+  }
+
+  setCardStatus(cardId, status) {
+    if (status !== 'active' && status !== 'blocked') {
+      throw new GatewayError(400, 'invalid_request', 'status must be "active" or "blocked".');
+    }
+    const account = this.accounts.get(cardId);
+    if (!account) throw new GatewayError(404, 'not_found', 'No such card.');
+    account.status = status;
+    return this.publicAccount(account);
+  }
+
+  publicAccount(account) {
+    const held = [...account.holds.values()].reduce((a, b) => a + b, 0);
+    return {
+      id: account.id,
+      object: 'card',
+      brand: 'opencard',
+      last4: account.last4,
+      expMonth: account.expMonth,
+      expYear: account.expYear,
+      holderName: account.holderName,
+      currency: account.currency,
+      status: account.status,
+      creditLimit: account.creditLimit,
+      balance: account.posted,
+      held,
+      available: account.creditLimit - account.posted - held,
+      createdAt: account.createdAt,
+    };
+  }
+
+  // ---- Tokenization ----------------------------------------------------
+
+  createToken(details = {}) {
+    const result = card.validateCard(details, this.now());
+    if (!result.valid) throw new GatewayError(400, result.code, result.message);
+    const token = {
+      id: newId('tok'),
+      secret: this.vault.encrypt({ number: result.number, cvc: String(details.cvc) }),
+      card: this.cardSummary(result),
+      fingerprint: this.vault.hmac(result.number),
+      used: false,
+      expiresAt: this.now().getTime() + TOKEN_TTL_MS,
+    };
+    this.tokens.set(token.id, token);
+    return {
+      id: token.id,
+      object: 'token',
+      card: token.card,
+      expiresAt: new Date(token.expiresAt).toISOString(),
+    };
+  }
+
+  cardSummary({ number, brand, expMonth, expYear }) {
+    return { brand, last4: number.slice(-4), expMonth, expYear };
+  }
+
+  // Resolves a payment source (token id or raw card details) into card data.
+  resolveSource({ token, card: rawCard }) {
+    if (token !== undefined) {
+      const record = typeof token === 'string' ? this.tokens.get(token) : undefined;
+      if (!record) throw new GatewayError(400, 'invalid_token', 'No such token.');
+      if (record.used) throw new GatewayError(400, 'token_already_used', 'The token has already been used.');
+      if (this.now().getTime() > record.expiresAt) {
+        throw new GatewayError(400, 'token_expired', 'The token has expired.');
+      }
+      const secret = this.vault.decrypt(record.secret);
+      // Tokens are single use; discard the sensitive data immediately.
+      record.used = true;
+      record.secret = null;
+      return { ...record.card, number: secret.number, cvc: secret.cvc };
+    }
+    if (rawCard && typeof rawCard === 'object') {
+      const result = card.validateCard(rawCard, this.now());
+      if (!result.valid) throw new GatewayError(400, result.code, result.message);
+      return { ...this.cardSummary(result), number: result.number, cvc: String(rawCard.cvc) };
+    }
+    throw new GatewayError(400, 'invalid_request', 'Either token or card is required.');
+  }
+
+  // ---- Network routing / issuer authorization --------------------------
+
+  authorizeWithNetwork(source, amount, currency, paymentId) {
+    if (source.brand === 'opencard') {
+      return this.issuerAuthorize(source, amount, currency, paymentId);
+    }
+    const code = EXTERNAL_TEST_DECLINES[source.number];
+    return code ? { approved: false, code } : { approved: true };
+  }
+
+  issuerAuthorize(source, amount, currency, paymentId) {
+    const fingerprint = this.vault.hmac(source.number);
+    const account = this.accountsByFingerprint.get(fingerprint);
+    if (!account) return { approved: false, code: 'card_declined' };
+    if (account.status !== 'active') return { approved: false, code: 'card_blocked' };
+    if (account.expMonth !== source.expMonth || account.expYear !== source.expYear) {
+      return { approved: false, code: 'card_declined' };
+    }
+    const cvcHash = this.vault.hmac(`${fingerprint}:${source.cvc}`);
+    if (!crypto.timingSafeEqual(Buffer.from(cvcHash), Buffer.from(account.cvcHash))) {
+      return { approved: false, code: 'incorrect_cvc' };
+    }
+    if (account.currency !== currency) return { approved: false, code: 'currency_not_supported' };
+    if (this.publicAccount(account).available < amount) {
+      return { approved: false, code: 'insufficient_funds' };
+    }
+    account.holds.set(paymentId, amount);
+    return { approved: true, accountId: account.id };
+  }
+
+  // Settles part (or all) of an authorization hold and releases the rest.
+  issuerCapture(payment, amount) {
+    const account = payment.issuerAccountId && this.accounts.get(payment.issuerAccountId);
+    if (!account) return;
+    account.holds.delete(payment.id);
+    account.posted += amount;
+  }
+
+  issuerRelease(payment) {
+    const account = payment.issuerAccountId && this.accounts.get(payment.issuerAccountId);
+    if (account) account.holds.delete(payment.id);
+  }
+
+  issuerRefund(payment, amount) {
+    const account = payment.issuerAccountId && this.accounts.get(payment.issuerAccountId);
+    if (account) account.posted -= amount;
+  }
+
+  // ---- Payments --------------------------------------------------------
+
+  createPayment(merchant, params = {}, { idempotencyKey } = {}) {
+    let idemKey;
+    let requestHash;
+    if (idempotencyKey !== undefined) {
+      if (typeof idempotencyKey !== 'string' || !idempotencyKey || idempotencyKey.length > 255) {
+        throw new GatewayError(400, 'invalid_request', 'Idempotency-Key must be 1-255 characters.');
+      }
+      idemKey = `${merchant.id}:${idempotencyKey}`;
+      requestHash = this.vault.hmac(JSON.stringify(params));
+      const previous = this.idempotency.get(idemKey);
+      if (previous) {
+        if (previous.requestHash !== requestHash) {
+          throw new GatewayError(409, 'idempotency_conflict', 'Idempotency-Key was reused with different parameters.');
+        }
+        return this.publicPayment(this.payments.get(previous.paymentId));
+      }
+    }
+
+    const amount = requireAmount(params.amount);
+    const currency = requireCurrency(params.currency);
+    const description = optionalString(params.description, 'description');
+    const capture = params.capture === undefined ? true : params.capture;
+    if (typeof capture !== 'boolean') {
+      throw new GatewayError(400, 'invalid_request', 'capture must be a boolean.');
+    }
+    const source = this.resolveSource(params);
+
+    const payment = {
+      id: newId('pay'),
+      merchantId: merchant.id,
+      amount,
+      currency,
+      description,
+      card: this.cardSummary(source),
+      status: 'declined',
+      amountCaptured: 0,
+      amountRefunded: 0,
+      authorizationCode: null,
+      failureCode: null,
+      failureMessage: null,
+      issuerAccountId: null,
+      refunds: [],
+      createdAt: this.now().toISOString(),
+    };
+
+    const decision = this.authorizeWithNetwork(source, amount, currency, payment.id);
+    if (decision.approved) {
+      payment.status = 'authorized';
+      payment.authorizationCode = String(crypto.randomInt(1000000)).padStart(6, '0');
+      payment.issuerAccountId = decision.accountId || null;
+    } else {
+      payment.failureCode = decision.code;
+      payment.failureMessage = DECLINE_MESSAGES[decision.code] || DECLINE_MESSAGES.card_declined;
+    }
+    this.payments.set(payment.id, payment);
+    if (idemKey) this.idempotency.set(idemKey, { requestHash, paymentId: payment.id });
+
+    if (payment.status === 'authorized' && capture) {
+      return this.capturePayment(merchant, payment.id);
+    }
+    return this.publicPayment(payment);
+  }
+
+  findPayment(merchant, paymentId) {
+    const payment = this.payments.get(paymentId);
+    if (!payment || payment.merchantId !== merchant.id) {
+      throw new GatewayError(404, 'not_found', 'No such payment.');
+    }
+    return payment;
+  }
+
+  getPayment(merchant, paymentId) {
+    return this.publicPayment(this.findPayment(merchant, paymentId));
+  }
+
+  listPayments(merchant) {
+    return [...this.payments.values()]
+      .filter((p) => p.merchantId === merchant.id)
+      .map((p) => this.publicPayment(p));
+  }
+
+  capturePayment(merchant, paymentId, { amount } = {}) {
+    const payment = this.findPayment(merchant, paymentId);
+    if (payment.status !== 'authorized') {
+      throw new GatewayError(409, 'invalid_state', `Cannot capture a payment with status "${payment.status}".`);
+    }
+    const toCapture = amount === undefined ? payment.amount : requireAmount(amount);
+    if (toCapture > payment.amount) {
+      throw new GatewayError(400, 'invalid_amount', 'Cannot capture more than the authorized amount.');
+    }
+    this.issuerCapture(payment, toCapture);
+    payment.amountCaptured = toCapture;
+    payment.status = 'captured';
+    return this.publicPayment(payment);
+  }
+
+  voidPayment(merchant, paymentId) {
+    const payment = this.findPayment(merchant, paymentId);
+    if (payment.status !== 'authorized') {
+      throw new GatewayError(409, 'invalid_state', `Cannot void a payment with status "${payment.status}".`);
+    }
+    this.issuerRelease(payment);
+    payment.status = 'voided';
+    return this.publicPayment(payment);
+  }
+
+  refundPayment(merchant, paymentId, { amount, reason } = {}) {
+    const payment = this.findPayment(merchant, paymentId);
+    if (payment.status !== 'captured' && payment.status !== 'partially_refunded') {
+      throw new GatewayError(409, 'invalid_state', `Cannot refund a payment with status "${payment.status}".`);
+    }
+    const refundable = payment.amountCaptured - payment.amountRefunded;
+    const toRefund = amount === undefined ? refundable : requireAmount(amount);
+    if (toRefund > refundable) {
+      throw new GatewayError(400, 'invalid_amount', `Cannot refund more than ${refundable}.`);
+    }
+    const refund = {
+      id: newId('re'),
+      object: 'refund',
+      amount: toRefund,
+      reason: optionalString(reason, 'reason'),
+      createdAt: this.now().toISOString(),
+    };
+    this.issuerRefund(payment, toRefund);
+    payment.refunds.push(refund);
+    payment.amountRefunded += toRefund;
+    payment.status = payment.amountRefunded === payment.amountCaptured ? 'refunded' : 'partially_refunded';
+    return this.publicPayment(payment);
+  }
+
+  getBalance(merchant) {
+    const balances = {};
+    for (const p of this.payments.values()) {
+      if (p.merchantId !== merchant.id || p.amountCaptured === 0) continue;
+      const b = balances[p.currency] || { currency: p.currency, captured: 0, refunded: 0, net: 0 };
+      b.captured += p.amountCaptured;
+      b.refunded += p.amountRefunded;
+      b.net = b.captured - b.refunded;
+      balances[p.currency] = b;
+    }
+    return { object: 'balance', balances: Object.values(balances) };
+  }
+
+  publicPayment(payment) {
+    const { issuerAccountId, ...rest } = payment;
+    return { object: 'payment', ...rest, card: { ...payment.card }, refunds: payment.refunds.map((r) => ({ ...r })) };
+  }
+}
+
+module.exports = { Gateway, GatewayError, SUPPORTED_CURRENCIES, EXTERNAL_TEST_DECLINES, MAX_AMOUNT };
