@@ -1,0 +1,15 @@
+{
+  "name": "open-card",
+  "version": "0.1.0",
+  "description": "Open-Card: an open payment gateway and card network (sandbox).",
+  "main": "src/gateway.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "AGPL-3.0-only",
+  "private": true
+}
