@@ -40,6 +40,7 @@ test('health check and checkout page', async () => {
   assert.match(page.data, /Open-Card/);
   assert.equal(page.headers.get('x-content-type-options'), 'nosniff');
   assert.match(page.headers.get('content-security-policy'), /default-src 'self'/);
+  assert.match(page.headers.get('strict-transport-security'), /max-age=\d+/);
 });
 
 test('full payment flow over HTTP', async () => {

@@ -1,0 +1,90 @@
+# PCI-DSS
+
+**Open-Card is not PCI-DSS certified.** Code alone cannot make a project
+PCI-DSS compliant. Compliance is checked for a specific *deployment*
+(infrastructure, people and processes). A Qualified Security Assessor (QSA)
+performs the assessment or, where permitted, the operator completes a
+Self-Assessment Questionnaire (SAQ). The result is a Report on Compliance (ROC)
+or an Attestation of Compliance (AOC). The v0 sandbox keeps everything in memory.
+Do not use it with real card data.
+
+This document does three things:
+
+- It maps the controls implemented in Open-Card's code to PCI-DSS v4.0
+  requirements.
+- It lists the known gaps.
+- It describes the remaining steps for an operator who wants to get a
+  deployment certified.
+
+## Controls implemented in code
+
+| PCI-DSS v4.0 | Control in Open-Card |
+| --- | --- |
+| 3.2.1 – keep stored account data to a minimum | Tokens are single use and expire after 15 minutes. Open-Card erases the encrypted card number and CVC as soon as a token is charged **or** expires. A timer runs `Gateway#purgeExpiredTokens` when the oldest token expires, so the data is erased even if no further requests arrive. |
+| 3.3.1 – no sensitive authentication data after authorization | Open-Card does not keep the CVC of an external card after authorization, either as plain text or as a hash. The CVC is also left out of the `Idempotency-Key` request fingerprint. As the issuer of Open-Card cards, Open-Card keeps a keyed HMAC-SHA256 hash of each issued CVC so it can verify that CVC (see 3.3.3). |
+| 3.4.1 – mask PAN when displayed | API responses, the checkout page and the audit trail show only the brand, the last 4 digits and the expiry date. |
+| 3.5.1 – make PAN unreadable wherever it is stored | Token data is encrypted with AES-256-GCM. Issued card numbers are stored as keyed HMAC-SHA256 fingerprints (`src/vault.js`). |
+| 4.2.1 – use strong cryptography in transit | Every response includes a `Strict-Transport-Security` header. TLS itself must be terminated in front of the app (see the gaps below). |
+| 6.2.4 – prevent common software attacks | Strict input validation and a JSON body size limit. Responses include `Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`. |
+| 7.2 – limit access to need to know | Merchants can read and change only their own payments. |
+| 8.3.1 / 8.6.3 – authenticate users | Merchant API keys are random 192-bit secrets. Each key is shown once and stored only as a keyed hash. |
+| 10.2.1 / 10.2.2 – keep audit logs | The audit trail (`Gateway#audit`) records security-relevant events (see the list below this table). Entries never include full card numbers, CVCs or API keys. `npm start` writes each entry to stdout as a JSON line (`{"audit": {...}}`), so the entries can be sent to a central log store. |
+
+The audit trail records these events:
+
+- merchant creation
+- failed API authentication
+- card issuing
+- card blocking and unblocking, including the automatic block after 5 wrong CVCs
+- tokenization
+- every payment authorization, decline, capture, void and refund
+
+Each entry contains:
+
+- an id
+- the event type
+- a UTC timestamp
+- the affected merchant, card or payment
+- the outcome
+
+## Known gaps
+
+These gaps must be closed, either in the code or in the hosting environment,
+before a production deployment could pass an assessment:
+
+- **The app does not use TLS (4.2.1).** The server speaks plain HTTP. It must
+  run behind a proxy or load balancer that terminates TLS 1.2 or later.
+- **Card administration does not require authentication (7.2, 8.2, 8.3).**
+  `POST /v1/cards`, `GET /v1/cards/:id` and `POST /v1/cards/:id/block|unblock`
+  have no issuer authentication. There is also no MFA (8.4) and no role-based
+  access.
+- **Failed API authentication is not locked out or rate-limited (8.3.4).**
+  Failures are logged but not throttled.
+- **Data and logs are kept only in memory (10.3, 10.5.1).** Audit entries are
+  held in an in-memory buffer limited to 10,000 entries and printed to stdout.
+  The log pipeline must keep them for 12 months and protect them from tampering.
+- **Audit entries do not include the source address of the request (10.2.2).**
+- **Token records are never deleted.** Once the card data is erased, each token
+  still keeps its brand, last 4 digits, expiry and HMAC fingerprint in memory.
+  The process does not remove these records.
+- **Key management is minimal (3.6, 3.7).** `OPEN_CARD_VAULT_KEY` is read from
+  the environment. There is no HSM or KMS integration, no key rotation and no
+  split knowledge or dual control.
+- **Full card data reaches the server, which puts the whole deployment in
+  scope.** The `card` payment source and the demo checkout page send full card
+  numbers to the gateway. The deployment therefore falls under SAQ D or a full
+  ROC. Script management for the payment page (6.4.3, 11.6.1) is not
+  implemented.
+
+## Steps to certification for an operator
+
+1. Close the gaps above. Run Open-Card only in a segmented cardholder data
+   environment (1.x, 2.x) on hardened, patched hosts (5.x, 6.3).
+2. Write and maintain the required policies, risk analyses, training and
+   incident response plan (12.x).
+3. Run quarterly internal vulnerability scans and external scans by an
+   Approved Scanning Vendor (ASV) (11.3). Run penetration tests every year
+   (11.4).
+4. Confirm your service provider level with the card brands. Complete a ROC
+   with a QSA, or SAQ D for Service Providers where allowed. Then submit the
+   AOC to your acquirer or the card brands.

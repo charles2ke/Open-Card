@@ -79,6 +79,29 @@ test('tokens expire', () => {
   assertGatewayError(() => gateway.createPayment(merchant, { amount: 100, currency: 'USD', token: token.id }), 400, 'token_expired');
 });
 
+test('expired tokens no longer retain the encrypted card number and CVC', () => {
+  let now = new Date(Date.UTC(2026, 0, 1));
+  const gateway = new Gateway({ now: () => now });
+  const expired = gateway.createToken({ number: '4242424242424242', expMonth: 1, expYear: 2030, cvc: '123' });
+  assert.ok(gateway.tokens.get(expired.id).secret);
+  now = new Date(now.getTime() + 16 * 60 * 1000);
+  const fresh = gateway.createToken({ number: '4242424242424242', expMonth: 1, expYear: 2030, cvc: '123' });
+  assert.equal(gateway.tokens.get(expired.id).secret, null);
+  assert.ok(gateway.tokens.get(fresh.id).secret);
+});
+
+test('a timer erases the card data of expired tokens without further requests', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const gateway = new Gateway();
+  const token = gateway.createToken({ number: '4242424242424242', expMonth: 1, expYear: 2030, cvc: '123' });
+  t.mock.timers.tick(14 * 60 * 1000);
+  assert.ok(gateway.tokens.get(token.id).secret);
+  t.mock.timers.tick(2 * 60 * 1000);
+  assert.equal(gateway.tokens.get(token.id).secret, null);
+  assert.equal(gateway.tokenExpiryQueue.length, 0);
+  assert.equal(gateway.tokenPurgeTimer, null);
+});
+
 test('tokenized cards cannot be charged after their expiry month', () => {
   let now = new Date(Date.UTC(2026, 11, 31, 23, 59));
   const gateway = new Gateway({ now: () => now });
@@ -219,8 +242,15 @@ test('idempotency keys return the original payment and reject different paramete
     409,
     'idempotency_conflict',
   );
+  // The CVC is not part of the stored request fingerprint (PCI-DSS 3.3.1), so a
+  // replay with a different CVC returns the original payment without a new charge.
+  assert.equal(
+    gateway.createPayment(merchant, { ...reordered, card: { ...reordered.card, cvc: '0000' } }, { idempotencyKey: 'order-1' }).id,
+    first.id,
+  );
+  assert.equal(gateway.getCard(issued.id).balance, 700);
   assertGatewayError(
-    () => gateway.createPayment(merchant, { ...reordered, card: { ...reordered.card, cvc: '0000' } }, { idempotencyKey: 'order-1' }),
+    () => gateway.createPayment(merchant, { ...params, card: { ...cardDetails, number: '4242424242424242' } }, { idempotencyKey: 'order-1' }),
     409,
     'idempotency_conflict',
   );
@@ -253,4 +283,56 @@ test('input validation', () => {
   assertGatewayError(() => gateway.createMerchant({}), 400, 'invalid_request');
   assertGatewayError(() => gateway.issueCard({ holderName: 'A', creditLimit: -1 }), 400, 'invalid_amount');
   assertGatewayError(() => gateway.createToken({ number: '123' }), 400, 'invalid_number');
+});
+
+test('security-relevant events are written to the audit trail without card data or API keys', () => {
+  const events = [];
+  const gateway = new Gateway({ onAudit: (entry) => events.push(entry) });
+  const { merchant, apiKey } = gateway.createMerchant({ name: 'Shop' });
+  const issued = gateway.issueCard({ holderName: 'Jane Doe', creditLimit: 10000, currency: 'USD' });
+  const cardDetails = { number: issued.number, expMonth: issued.expMonth, expYear: issued.expYear, cvc: issued.cvc };
+  assert.throws(() => gateway.authenticate('sk_test_wrong'));
+  const token = gateway.createToken(cardDetails);
+  const paid = gateway.createPayment(merchant, { amount: 1000, currency: 'USD', token: token.id });
+  gateway.refundPayment(merchant, paid.id, { amount: 100 });
+  const held = gateway.createPayment(merchant, { amount: 100, currency: 'USD', card: cardDetails, capture: false });
+  gateway.voidPayment(merchant, held.id);
+  const wrongCvc = issued.cvc === '000' ? '111' : '000';
+  for (let i = 0; i < 5; i += 1) {
+    gateway.createPayment(merchant, { amount: 100, currency: 'USD', card: { ...cardDetails, cvc: wrongCvc } });
+  }
+  gateway.setCardStatus(issued.id, 'active');
+
+  assert.deepEqual(events, gateway.auditLog);
+  const types = events.map((e) => e.type);
+  for (const type of [
+    'merchant.created',
+    'card.issued',
+    'auth.failed',
+    'token.created',
+    'payment.authorized',
+    'payment.captured',
+    'payment.refunded',
+    'payment.voided',
+    'payment.declined',
+  ]) {
+    assert.ok(types.includes(type), `missing ${type}`);
+  }
+  const statusChanges = events.filter((e) => e.type === 'card.status_changed');
+  assert.deepEqual(
+    statusChanges.map(({ status, reason }) => ({ status, reason })),
+    [
+      { status: 'blocked', reason: 'too_many_failed_cvc' },
+      { status: 'active', reason: 'requested' },
+    ],
+  );
+  for (const entry of events) {
+    assert.match(entry.id, /^evt_/);
+    assert.ok(!Number.isNaN(Date.parse(entry.at)));
+  }
+  const serialized = JSON.stringify(events);
+  assert.ok(!serialized.includes(issued.number));
+  assert.ok(!serialized.includes(apiKey));
+  assert.ok(!serialized.includes('sk_test_wrong'));
+  assert.ok(!/"cvc"/.test(serialized));
 });

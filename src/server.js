@@ -17,6 +17,7 @@ const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
   'Cache-Control': 'no-store',
   'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
 };
@@ -155,7 +156,10 @@ function createServer({ gateway = new Gateway() } = {}) {
 if (require.main === module) {
   const port = Number(process.env.PORT) || 3000;
   const host = process.env.HOST || '127.0.0.1';
-  createServer().listen(port, host, () => {
+  // Emit the audit trail as JSON lines on stdout so it can be shipped to a
+  // centralized, tamper-resistant log store (PCI-DSS Req. 10).
+  const gateway = new Gateway({ onAudit: (entry) => console.log(JSON.stringify({ audit: entry })) });
+  createServer({ gateway }).listen(port, host, () => {
     console.log(`Open-Card gateway (sandbox) listening on http://${host}:${port}`);
   });
 }
