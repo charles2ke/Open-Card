@@ -69,6 +69,9 @@
     try {
       const merchant = await api('POST', '/v1/merchants', { name: 'Demo Shop' });
       state.apiKey = merchant.data.apiKey;
+      state.paymentId = null;
+      $('result').hidden = true;
+      $('refund-btn').hidden = true;
       const currency = $('currency').value;
       const card = await api('POST', '/v1/cards', { holderName: 'Demo Customer', creditLimit: 100000, currency });
       state.cardId = card.data.id;
@@ -92,6 +95,7 @@
       showPayment(0, { error: { message: 'Run the sandbox setup first.' } });
       return;
     }
+    const apiKey = state.apiKey;
     $('pay-btn').disabled = true;
     try {
       const token = await api('POST', '/v1/tokens', {
@@ -100,6 +104,7 @@
         expYear: Number($('exp-year').value),
         cvc: $('cvc').value,
       });
+      if (state.apiKey !== apiKey) return;
       if (token.status !== 201) {
         showPayment(token.status, token.data);
         return;
@@ -109,8 +114,9 @@
         'POST',
         '/v1/payments',
         { amount, currency: $('currency').value, token: token.data.id, description: 'Demo checkout' },
-        state.apiKey,
+        apiKey,
       );
+      if (state.apiKey !== apiKey) return;
       showPayment(payment.status, payment.data);
       await refreshCard();
     } finally {
@@ -119,7 +125,9 @@
   });
 
   $('refund-btn').addEventListener('click', async () => {
-    const res = await api('POST', `/v1/payments/${encodeURIComponent(state.paymentId)}/refunds`, {}, state.apiKey);
+    const apiKey = state.apiKey;
+    const res = await api('POST', `/v1/payments/${encodeURIComponent(state.paymentId)}/refunds`, {}, apiKey);
+    if (state.apiKey !== apiKey) return;
     showPayment(res.status, res.data);
     await refreshCard();
   });
