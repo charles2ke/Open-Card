@@ -228,6 +228,9 @@ class Gateway {
       if (this.now().getTime() > record.expiresAt) {
         throw new GatewayError(400, 'token_expired', 'The token has expired.');
       }
+      if (card.isExpired(record.card.expMonth, record.card.expYear, this.now())) {
+        throw new GatewayError(400, 'expired_card', 'The card has expired.');
+      }
       const secret = this.vault.decrypt(record.secret);
       // Tokens are single use; discard the sensitive data immediately.
       record.used = true;
@@ -304,7 +307,11 @@ class Gateway {
         throw new GatewayError(400, 'invalid_request', 'Idempotency-Key must be 1-255 characters.');
       }
       idemKey = `${merchant.id}:${idempotencyKey}`;
-      requestHash = this.vault.hmac(JSON.stringify(params));
+      requestHash = this.vault.hmac(JSON.stringify(params, (key, value) =>
+        value && typeof value === 'object' && !Array.isArray(value)
+          ? Object.fromEntries(Object.keys(value).sort().map((name) => [name, value[name]]))
+          : value,
+      ));
       const previous = this.idempotency.get(idemKey);
       if (previous) {
         if (previous.requestHash !== requestHash) {

@@ -79,6 +79,23 @@ test('tokens expire', () => {
   assertGatewayError(() => gateway.createPayment(merchant, { amount: 100, currency: 'USD', token: token.id }), 400, 'token_expired');
 });
 
+test('tokenized cards cannot be charged after their expiry month', () => {
+  let now = new Date(Date.UTC(2026, 11, 31, 23, 59));
+  const gateway = new Gateway({ now: () => now });
+  const { merchant } = gateway.createMerchant({ name: 'Shop' });
+  const details = { number: '4242424242424242', expMonth: 12, expYear: 2026, cvc: '123' };
+  const validToken = gateway.createToken(details);
+  const expiredToken = gateway.createToken(details);
+  assert.equal(gateway.createPayment(merchant, { amount: 100, currency: 'USD', token: validToken.id }).status, 'captured');
+  now = new Date(Date.UTC(2027, 0, 1));
+  assertGatewayError(
+    () => gateway.createPayment(merchant, { amount: 100, currency: 'USD', token: expiredToken.id }),
+    400,
+    'expired_card',
+  );
+  assert.equal(gateway.listPayments(merchant).length, 1);
+});
+
 test('issuer declines: insufficient funds, wrong CVC, blocked card, currency mismatch', () => {
   const { gateway, merchant, issued, cardDetails } = setup();
   let p = gateway.createPayment(merchant, { amount: 10001, currency: 'USD', card: cardDetails });
@@ -190,9 +207,33 @@ test('idempotency keys return the original payment and reject different paramete
   const first = gateway.createPayment(merchant, params, { idempotencyKey: 'order-1' });
   const second = gateway.createPayment(merchant, params, { idempotencyKey: 'order-1' });
   assert.equal(first.id, second.id);
+  const reordered = {
+    card: { cvc: cardDetails.cvc, expYear: cardDetails.expYear, expMonth: cardDetails.expMonth, number: cardDetails.number },
+    currency: 'USD',
+    amount: 700,
+  };
+  assert.equal(gateway.createPayment(merchant, reordered, { idempotencyKey: 'order-1' }).id, first.id);
   assert.equal(gateway.getCard(issued.id).balance, 700);
   assertGatewayError(
     () => gateway.createPayment(merchant, { ...params, amount: 800 }, { idempotencyKey: 'order-1' }),
+    409,
+    'idempotency_conflict',
+  );
+  assertGatewayError(
+    () => gateway.createPayment(merchant, { ...reordered, card: { ...reordered.card, cvc: '0000' } }, { idempotencyKey: 'order-1' }),
+    409,
+    'idempotency_conflict',
+  );
+});
+
+test('idempotency canonicalizes objects inside arrays without changing array order', () => {
+  const { gateway, merchant, cardDetails } = setup();
+  const params = { amount: 100, currency: 'USD', card: cardDetails, metadata: [{ b: 2, a: 1 }, 'x'] };
+  const first = gateway.createPayment(merchant, params, { idempotencyKey: 'nested' });
+  const reordered = { ...params, metadata: [{ a: 1, b: 2 }, 'x'] };
+  assert.equal(gateway.createPayment(merchant, reordered, { idempotencyKey: 'nested' }).id, first.id);
+  assertGatewayError(
+    () => gateway.createPayment(merchant, { ...reordered, metadata: ['x', { a: 1, b: 2 }] }, { idempotencyKey: 'nested' }),
     409,
     'idempotency_conflict',
   );

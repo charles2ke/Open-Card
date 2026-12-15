@@ -36,6 +36,7 @@ test('isExpired treats the expiry month as valid through its last day', () => {
   assert.equal(card.isExpired(11, 2026, now), true);
   assert.equal(card.isExpired(1, 27, now), false);
   assert.equal(card.isExpired(13, 2030, now), true);
+  assert.equal(card.isExpired(12, 1000000, now), true);
 });
 
 test('maskNumber hides the middle digits', () => {
@@ -49,6 +50,7 @@ test('validateCard returns specific error codes', () => {
   assert.equal(card.validateCard({ number: '4242424242424241', expMonth: 12, expYear: 2030, cvc: '123' }, now).code, 'invalid_number');
   assert.equal(card.validateCard({ number: '4242424242424242', expMonth: 0, expYear: 2030, cvc: '123' }, now).code, 'invalid_expiry');
   assert.equal(card.validateCard({ number: '4242424242424242', expMonth: 1, expYear: 2025, cvc: '123' }, now).code, 'expired_card');
+  assert.equal(card.validateCard({ number: '4242424242424242', expMonth: 12, expYear: 1000000, cvc: '123' }, now).code, 'expired_card');
   assert.equal(card.validateCard({ number: '4242424242424242', expMonth: 1, expYear: 2030, cvc: '12' }, now).code, 'invalid_cvc');
   assert.equal(card.validateCard({ number: '378282246310005', expMonth: 1, expYear: 2030, cvc: '123' }, now).code, 'invalid_cvc');
   assert.equal(card.validateCard({ number: '378282246310005', expMonth: 1, expYear: 2030, cvc: '1234' }, now).valid, true);

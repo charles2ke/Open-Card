@@ -70,7 +70,7 @@ function isExpired(expMonth, expYear, now = new Date()) {
   const fullYear = year < 100 ? 2000 + year : year;
   // A card is valid through the last day of its expiry month.
   const endOfMonth = new Date(Date.UTC(fullYear, month, 1));
-  return now.getTime() >= endOfMonth.getTime();
+  return !Number.isFinite(endOfMonth.getTime()) || now.getTime() >= endOfMonth.getTime();
 }
 
 function validCvc(cvc, brand) {

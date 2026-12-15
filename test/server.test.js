@@ -120,3 +120,14 @@ test('error handling', async () => {
   const big = await call('POST', '/v1/merchants', { body: JSON.stringify({ name: 'x'.repeat(70 * 1024) }) });
   assert.equal(big.status, 413);
 });
+
+test('JSON content type matches the media type case-insensitively', async () => {
+  for (const type of ['application/json', 'Application/JSON', 'application/json; charset=utf-8']) {
+    const res = await call('POST', '/v1/merchants', { body: { name: 'Shop' }, headers: { 'Content-Type': type } });
+    assert.equal(res.status, 201);
+  }
+  for (const type of ['application/jsonp', 'application/json-patch+json', 'text/application/json']) {
+    const res = await call('POST', '/v1/merchants', { body: { name: 'Shop' }, headers: { 'Content-Type': type } });
+    assert.equal(res.status, 415);
+  }
+});

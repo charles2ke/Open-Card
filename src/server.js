@@ -54,7 +54,7 @@ function readJson(req) {
     req.on('end', () => {
       if (failed) return;
       if (size === 0) return resolve({});
-      if (!type.startsWith('application/json')) {
+      if (type.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
         return reject(new GatewayError(415, 'unsupported_media_type', 'Content-Type must be application/json.'));
       }
       try {
