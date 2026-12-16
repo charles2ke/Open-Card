@@ -9,6 +9,7 @@ const MAX_AMOUNT = 99999999; // in minor units (e.g. cents)
 const TOKEN_TTL_MS = 15 * 60 * 1000;
 const CARD_VALIDITY_YEARS = 4;
 const MAX_FAILED_CVC_ATTEMPTS = 5;
+const MAX_AUDIT_ENTRIES = 10000; // in-memory buffer; use onAudit to persist events
 
 // Test card numbers for the simulated external networks (Visa, Mastercard,
 // Amex, Discover). Any other valid number on those networks is approved.
@@ -77,16 +78,37 @@ function optionalString(value, field, max = 255) {
 //  * the Open-Card network and issuer for cards in the "99" range,
 //  * a simulator for external networks (Visa, Mastercard, Amex, Discover).
 class Gateway {
-  constructor({ vault = new Vault(), now = () => new Date() } = {}) {
+  constructor({ vault = new Vault(), now = () => new Date(), onAudit = () => {} } = {}) {
     this.vault = vault;
     this.now = now;
+    this.onAudit = onAudit;
+    this.auditLog = [];
     this.merchants = new Map();
     this.apiKeyIndex = new Map();
     this.accounts = new Map(); // Open-Card issuer accounts by id
     this.accountsByFingerprint = new Map();
     this.tokens = new Map();
+    this.tokenExpiryQueue = []; // tokens still holding card data, oldest first
+    this.tokenExpiryHead = 0;
+    this.tokenPurgeTimer = null;
     this.payments = new Map();
     this.idempotency = new Map();
+  }
+
+  // ---- Audit trail -----------------------------------------------------
+
+  // Records a security-relevant event (PCI-DSS Req. 10.2). Entries must never
+  // contain full card numbers, CVCs or API keys.
+  audit(type, details = {}) {
+    const entry = { id: newId('evt'), type, at: this.now().toISOString(), ...details };
+    this.auditLog.push(entry);
+    if (this.auditLog.length > MAX_AUDIT_ENTRIES) this.auditLog.shift();
+    try {
+      this.onAudit(entry);
+    } catch {
+      // A failing sink must not interrupt an operation after its state has changed.
+    }
+    return entry;
   }
 
   // ---- Merchants -------------------------------------------------------
@@ -99,12 +121,14 @@ class Gateway {
     const apiKey = `sk_test_${crypto.randomBytes(24).toString('hex')}`;
     this.merchants.set(merchant.id, merchant);
     this.apiKeyIndex.set(this.vault.hmac(apiKey), merchant.id);
+    this.audit('merchant.created', { merchantId: merchant.id });
     return { merchant: { object: 'merchant', ...merchant }, apiKey };
   }
 
   authenticate(apiKey) {
     const merchantId = typeof apiKey === 'string' ? this.apiKeyIndex.get(this.vault.hmac(apiKey)) : undefined;
     if (!merchantId) {
+      this.audit('auth.failed', { reason: apiKey === undefined ? 'missing_api_key' : 'invalid_api_key' });
       throw new GatewayError(401, 'unauthorized', 'A valid API key is required.');
     }
     return this.merchants.get(merchantId);
@@ -151,6 +175,7 @@ class Gateway {
     };
     this.accounts.set(account.id, account);
     this.accountsByFingerprint.set(fingerprint, account);
+    this.audit('card.issued', { cardId: account.id });
 
     // The full number and CVC are only ever returned here, once.
     return { ...this.publicAccount(account), number, cvc };
@@ -170,6 +195,7 @@ class Gateway {
     if (!account) throw new GatewayError(404, 'not_found', 'No such card.');
     account.status = status;
     if (status === 'active') account.failedCvcAttempts = 0;
+    this.audit('card.status_changed', { cardId: account.id, status, reason: 'requested' });
     return this.publicAccount(account);
   }
 
@@ -195,7 +221,41 @@ class Gateway {
 
   // ---- Tokenization ----------------------------------------------------
 
+  // Erases the encrypted card number and CVC of expired tokens so sensitive
+  // authentication data is not retained once it can no longer be used
+  // (PCI-DSS Req. 3.2.1 / 3.3.1). Tokens share one TTL, so the queue is in
+  // expiry order and only its head needs to be checked.
+  purgeExpiredTokens() {
+    const nowMs = this.now().getTime();
+    const queue = this.tokenExpiryQueue;
+    let head = this.tokenExpiryHead;
+    while (head < queue.length && (queue[head].secret === null || nowMs > queue[head].expiresAt)) {
+      queue[head].secret = null;
+      queue[head] = undefined;
+      head += 1;
+    }
+    if (head && head * 2 >= queue.length) {
+      this.tokenExpiryQueue = queue.slice(head);
+      head = 0;
+    }
+    this.tokenExpiryHead = head;
+  }
+
+  // Runs purgeExpiredTokens when the oldest token expires, so card data is
+  // erased even if no further requests arrive.
+  scheduleTokenPurge() {
+    if (this.tokenPurgeTimer || this.tokenExpiryHead === this.tokenExpiryQueue.length) return;
+    const delay = Math.max(0, this.tokenExpiryQueue[this.tokenExpiryHead].expiresAt - this.now().getTime()) + 1;
+    this.tokenPurgeTimer = setTimeout(() => {
+      this.tokenPurgeTimer = null;
+      this.purgeExpiredTokens();
+      this.scheduleTokenPurge();
+    }, delay);
+    this.tokenPurgeTimer.unref();
+  }
+
   createToken(details = {}) {
+    this.purgeExpiredTokens();
     const result = card.validateCard(details, this.now());
     if (!result.valid) throw new GatewayError(400, result.code, result.message);
     const token = {
@@ -207,6 +267,9 @@ class Gateway {
       expiresAt: this.now().getTime() + TOKEN_TTL_MS,
     };
     this.tokens.set(token.id, token);
+    this.tokenExpiryQueue.push(token);
+    this.scheduleTokenPurge();
+    this.audit('token.created', { tokenId: token.id });
     return {
       id: token.id,
       object: 'token',
@@ -222,6 +285,7 @@ class Gateway {
   // Resolves a payment source (token id or raw card details) into card data.
   resolveSource({ token, card: rawCard }) {
     if (token !== undefined) {
+      this.purgeExpiredTokens();
       const record = typeof token === 'string' ? this.tokens.get(token) : undefined;
       if (!record) throw new GatewayError(400, 'invalid_token', 'No such token.');
       if (record.used) throw new GatewayError(400, 'token_already_used', 'The token has already been used.');
@@ -267,7 +331,10 @@ class Gateway {
     if (!crypto.timingSafeEqual(Buffer.from(cvcHash), Buffer.from(account.cvcHash))) {
       // Block the card after repeated wrong CVCs to stop brute-force guessing.
       account.failedCvcAttempts += 1;
-      if (account.failedCvcAttempts >= MAX_FAILED_CVC_ATTEMPTS) account.status = 'blocked';
+      if (account.failedCvcAttempts >= MAX_FAILED_CVC_ATTEMPTS && account.status !== 'blocked') {
+        account.status = 'blocked';
+        this.audit('card.status_changed', { cardId: account.id, status: 'blocked', reason: 'too_many_failed_cvc' });
+      }
       return { approved: false, code: 'incorrect_cvc' };
     }
     account.failedCvcAttempts = 0;
@@ -307,8 +374,12 @@ class Gateway {
         throw new GatewayError(400, 'invalid_request', 'Idempotency-Key must be 1-255 characters.');
       }
       idemKey = `${merchant.id}:${idempotencyKey}`;
+      // The CVC is left out so no derivative of it is retained after
+      // authorization (PCI-DSS Req. 3.3.1).
       requestHash = this.vault.hmac(JSON.stringify(params, (key, value) =>
-        value && typeof value === 'object' && !Array.isArray(value)
+        key === 'cvc'
+          ? undefined
+          : value && typeof value === 'object' && !Array.isArray(value)
           ? Object.fromEntries(Object.keys(value).sort().map((name) => [name, value[name]]))
           : value,
       ));
@@ -358,6 +429,13 @@ class Gateway {
       payment.failureMessage = DECLINE_MESSAGES[decision.code] || DECLINE_MESSAGES.card_declined;
     }
     this.payments.set(payment.id, payment);
+    this.audit(payment.status === 'authorized' ? 'payment.authorized' : 'payment.declined', {
+      merchantId: merchant.id,
+      paymentId: payment.id,
+      amount,
+      currency,
+      ...(payment.failureCode ? { failureCode: payment.failureCode } : {}),
+    });
     if (idemKey) this.idempotency.set(idemKey, { requestHash, paymentId: payment.id });
 
     if (payment.status === 'authorized' && capture) {
@@ -396,6 +474,7 @@ class Gateway {
     this.issuerCapture(payment, toCapture);
     payment.amountCaptured = toCapture;
     payment.status = 'captured';
+    this.audit('payment.captured', { merchantId: merchant.id, paymentId: payment.id, amount: toCapture });
     return this.publicPayment(payment);
   }
 
@@ -406,6 +485,7 @@ class Gateway {
     }
     this.issuerRelease(payment);
     payment.status = 'voided';
+    this.audit('payment.voided', { merchantId: merchant.id, paymentId: payment.id });
     return this.publicPayment(payment);
   }
 
@@ -430,6 +510,7 @@ class Gateway {
     payment.refunds.push(refund);
     payment.amountRefunded += toRefund;
     payment.status = payment.amountRefunded === payment.amountCaptured ? 'refunded' : 'partially_refunded';
+    this.audit('payment.refunded', { merchantId: merchant.id, paymentId: payment.id, amount: toRefund });
     return this.publicPayment(payment);
   }
 

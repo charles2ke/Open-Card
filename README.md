@@ -4,7 +4,9 @@ Payment Gateway
 Open-Card is an open-source payment gateway and card network, modelled on
 how networks such as Visa and Mastercard work. **v0 is a sandbox**: all data
 is held in memory, no real money moves, and it is not PCI-DSS certified — do
-not use it with real card details.
+not use it with real card details. See [docs/PCI-DSS.md](docs/PCI-DSS.md) for
+the PCI-DSS controls that are implemented, the known gaps and the path to
+certification.
 
 It plays every role in a card payment:
 
@@ -37,7 +39,7 @@ Open http://127.0.0.1:3000 for a demo checkout page: click **Create merchant
 ## Security model
 
 - Card numbers in tokens are encrypted with AES-256-GCM and are erased as soon
-  as the (single-use, 15-minute) token is charged.
+  as the (single-use, 15-minute) token is charged or expires.
 - Issued card numbers, CVCs and merchant API keys are stored only as keyed
   HMAC-SHA256 hashes; the full number, CVC and API key are returned **once**,
   at creation.
@@ -46,6 +48,12 @@ Open http://127.0.0.1:3000 for a demo checkout page: click **Create merchant
 - Merchants can only access their own payments.
 - An Open-Card card is blocked after 5 consecutive incorrect CVC attempts
   (unblock it with `POST /v1/cards/:id/unblock`).
+- Security-relevant events (failed authentication, card blocks, payment
+  authorizations, declines, captures, voids and refunds) are written to an
+  audit trail, printed as JSON lines on stdout by `npm start`. Audit entries
+  never contain card numbers, CVCs or API keys.
+- Responses include `Strict-Transport-Security`; run the gateway behind a TLS
+  terminating proxy.
 
 ## API
 
