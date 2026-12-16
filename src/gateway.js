@@ -1,15 +1,21 @@
 'use strict';
 
 const crypto = require('crypto');
+const { AsyncLocalStorage } = require('async_hooks');
 const card = require('./card');
 const { Vault } = require('./vault');
 
 const SUPPORTED_CURRENCIES = ['USD', 'EUR', 'GBP', 'KES', 'NGN', 'ZAR'];
 const MAX_AMOUNT = 99999999; // in minor units (e.g. cents)
 const TOKEN_TTL_MS = 15 * 60 * 1000;
+const TOKEN_RECORD_RETENTION_MS = 24 * 60 * 60 * 1000; // after expiry
 const CARD_VALIDITY_YEARS = 4;
 const MAX_FAILED_CVC_ATTEMPTS = 5;
 const MAX_AUDIT_ENTRIES = 10000; // in-memory buffer; use onAudit to persist events
+const MAX_FAILED_AUTH_ATTEMPTS = 10; // per source address
+const AUTH_LOCKOUT_MS = 30 * 60 * 1000;
+const MAX_TRACKED_AUTH_SOURCES = 10000;
+const MIN_ISSUER_KEY_LENGTH = 32;
 
 // Test card numbers for the simulated external networks (Visa, Mastercard,
 // Amex, Discover). Any other valid number on those networks is approved.
@@ -78,11 +84,18 @@ function optionalString(value, field, max = 255) {
 //  * the Open-Card network and issuer for cards in the "99" range,
 //  * a simulator for external networks (Visa, Mastercard, Amex, Discover).
 class Gateway {
-  constructor({ vault = new Vault(), now = () => new Date(), onAudit = () => {} } = {}) {
+  constructor({ vault = new Vault(), now = () => new Date(), onAudit = () => {}, issuerKey } = {}) {
+    if (issuerKey !== undefined && (typeof issuerKey !== 'string' || issuerKey.length < MIN_ISSUER_KEY_LENGTH
+      || /[^\x21-\x7e]/.test(issuerKey))) {
+      throw new Error(`Issuer key must be a string of at least ${MIN_ISSUER_KEY_LENGTH} characters using printable non-space ASCII.`);
+    }
     this.vault = vault;
     this.now = now;
     this.onAudit = onAudit;
     this.auditLog = [];
+    this.context = new AsyncLocalStorage();
+    this.issuerKeyHash = issuerKey === undefined ? null : this.vault.hmac(issuerKey);
+    this.authFailures = new Map(); // failed authentication attempts by source address
     this.merchants = new Map();
     this.apiKeyIndex = new Map();
     this.accounts = new Map(); // Open-Card issuer accounts by id
@@ -91,6 +104,7 @@ class Gateway {
     this.tokenExpiryQueue = []; // tokens still holding card data, oldest first
     this.tokenExpiryHead = 0;
     this.tokenPurgeTimer = null;
+    this.tokenPurgeAt = null;
     this.payments = new Map();
     this.idempotency = new Map();
   }
@@ -100,7 +114,8 @@ class Gateway {
   // Records a security-relevant event (PCI-DSS Req. 10.2). Entries must never
   // contain full card numbers, CVCs or API keys.
   audit(type, details = {}) {
-    const entry = { id: newId('evt'), type, at: this.now().toISOString(), ...details };
+    const source = this.currentSource();
+    const entry = { id: newId('evt'), type, at: this.now().toISOString(), ...(source ? { source } : {}), ...details };
     this.auditLog.push(entry);
     if (this.auditLog.length > MAX_AUDIT_ENTRIES) this.auditLog.shift();
     try {
@@ -109,6 +124,75 @@ class Gateway {
       // A failing sink must not interrupt an operation after its state has changed.
     }
     return entry;
+  }
+
+  // ---- Request context -------------------------------------------------
+
+  // Runs fn with request details (such as the client's source address) that
+  // are added to audit entries and used to throttle failed authentication.
+  runInContext(context, fn) {
+    return this.context.run(context, fn);
+  }
+
+  currentSource() {
+    const context = this.context.getStore();
+    return context && typeof context.source === 'string' && context.source ? context.source : undefined;
+  }
+
+  // ---- Authentication lockout ------------------------------------------
+
+  // Rejects requests from a source address that is locked out after too many
+  // failed authentication attempts.
+  checkAuthLockout() {
+    const key = this.currentSource() || 'unknown';
+    const record = this.authFailures.get(key);
+    const nowMs = this.now().getTime();
+    let atCapacity = !record && this.authFailures.size >= MAX_TRACKED_AUTH_SOURCES;
+    if (atCapacity) {
+      for (const entry of this.authFailures.values()) {
+        if (entry.lockedUntil <= nowMs) {
+          atCapacity = false;
+          break;
+        }
+      }
+    }
+    if ((record && record.lockedUntil > nowMs) || atCapacity) {
+      this.audit('auth.failed', { reason: atCapacity ? 'lockout_capacity' : 'locked_out' });
+      throw new GatewayError(429, 'too_many_attempts', 'Too many failed authentication attempts. Try again later.');
+    }
+    if (record && record.lockedUntil) this.authFailures.delete(key);
+  }
+
+  recordAuthFailure(reason, scope) {
+    const key = this.currentSource() || 'unknown';
+    const nowMs = this.now().getTime();
+    const existing = this.authFailures.get(key);
+    if (!existing && this.authFailures.size >= MAX_TRACKED_AUTH_SOURCES) {
+      let candidate;
+      for (const [source, entry] of this.authFailures) {
+        if (entry.lockedUntil && entry.lockedUntil <= nowMs) {
+          candidate = source;
+          break;
+        }
+        if (!entry.lockedUntil && candidate === undefined) candidate = source;
+      }
+      if (candidate === undefined) {
+        this.audit('auth.failed', { reason: 'lockout_capacity' });
+        throw new GatewayError(429, 'too_many_attempts', 'Too many failed authentication attempts. Try again later.');
+      }
+      this.authFailures.delete(candidate);
+    }
+    const record = existing || { failures: [], lockedUntil: 0 };
+    record.failures = record.failures.filter((at) => nowMs - at <= AUTH_LOCKOUT_MS);
+    record.failures.push(nowMs);
+    // Re-insert so the map stays ordered by most recent failure.
+    this.authFailures.delete(key);
+    this.authFailures.set(key, record);
+    this.audit('auth.failed', { reason, scope });
+    if (record.failures.length >= MAX_FAILED_AUTH_ATTEMPTS) {
+      record.lockedUntil = nowMs + AUTH_LOCKOUT_MS;
+      this.audit('auth.locked_out', { scope, until: new Date(record.lockedUntil).toISOString() });
+    }
   }
 
   // ---- Merchants -------------------------------------------------------
@@ -126,12 +210,26 @@ class Gateway {
   }
 
   authenticate(apiKey) {
+    this.checkAuthLockout();
     const merchantId = typeof apiKey === 'string' ? this.apiKeyIndex.get(this.vault.hmac(apiKey)) : undefined;
     if (!merchantId) {
-      this.audit('auth.failed', { reason: apiKey === undefined ? 'missing_api_key' : 'invalid_api_key' });
+      this.recordAuthFailure(apiKey === undefined ? 'missing_api_key' : 'invalid_api_key', 'merchant');
       throw new GatewayError(401, 'unauthorized', 'A valid API key is required.');
     }
     return this.merchants.get(merchantId);
+  }
+
+  // Card administration requires the issuer key when one is configured. In
+  // sandbox mode (no issuer key) these endpoints are open.
+  authenticateIssuer(key) {
+    if (this.issuerKeyHash === null) return;
+    this.checkAuthLockout();
+    const valid = typeof key === 'string'
+      && crypto.timingSafeEqual(Buffer.from(this.vault.hmac(key)), Buffer.from(this.issuerKeyHash));
+    if (!valid) {
+      this.recordAuthFailure(key === undefined ? 'missing_issuer_key' : 'invalid_issuer_key', 'issuer');
+      throw new GatewayError(401, 'unauthorized', 'A valid issuer key is required.');
+    }
   }
 
   // ---- Open-Card issuing -----------------------------------------------
@@ -224,9 +322,16 @@ class Gateway {
   // Erases the encrypted card number and CVC of expired tokens so sensitive
   // authentication data is not retained once it can no longer be used
   // (PCI-DSS Req. 3.2.1 / 3.3.1). Tokens share one TTL, so the queue is in
-  // expiry order and only its head needs to be checked.
+  // expiry order and only its head needs to be checked. Token records are
+  // deleted TOKEN_RECORD_RETENTION_MS after they expire (the token map is
+  // also in expiry order).
   purgeExpiredTokens() {
     const nowMs = this.now().getTime();
+    for (const [id, token] of this.tokens) {
+      if (nowMs <= token.expiresAt + TOKEN_RECORD_RETENTION_MS) break;
+      token.secret = null;
+      this.tokens.delete(id);
+    }
     const queue = this.tokenExpiryQueue;
     let head = this.tokenExpiryHead;
     while (head < queue.length && (queue[head].secret === null || nowMs > queue[head].expiresAt)) {
@@ -241,13 +346,21 @@ class Gateway {
     this.tokenExpiryHead = head;
   }
 
-  // Runs purgeExpiredTokens when the oldest token expires, so card data is
-  // erased even if no further requests arrive.
+  // Runs at the next secret expiry or record deletion, even without requests.
   scheduleTokenPurge() {
-    if (this.tokenPurgeTimer || this.tokenExpiryHead === this.tokenExpiryQueue.length) return;
-    const delay = Math.max(0, this.tokenExpiryQueue[this.tokenExpiryHead].expiresAt - this.now().getTime()) + 1;
+    const nextSecret = this.tokenExpiryQueue[this.tokenExpiryHead];
+    const oldestRecord = this.tokens.values().next().value;
+    const nextAt = Math.min(
+      nextSecret ? nextSecret.expiresAt + 1 : Infinity,
+      oldestRecord ? oldestRecord.expiresAt + TOKEN_RECORD_RETENTION_MS + 1 : Infinity,
+    );
+    if (nextAt === Infinity || (this.tokenPurgeTimer && this.tokenPurgeAt <= nextAt)) return;
+    if (this.tokenPurgeTimer) clearTimeout(this.tokenPurgeTimer);
+    this.tokenPurgeAt = nextAt;
+    const delay = Math.max(0, nextAt - this.now().getTime());
     this.tokenPurgeTimer = setTimeout(() => {
       this.tokenPurgeTimer = null;
+      this.tokenPurgeAt = null;
       this.purgeExpiredTokens();
       this.scheduleTokenPurge();
     }, delay);
@@ -533,4 +646,12 @@ class Gateway {
   }
 }
 
-module.exports = { Gateway, GatewayError, SUPPORTED_CURRENCIES, EXTERNAL_TEST_DECLINES, MAX_AMOUNT };
+module.exports = {
+  Gateway,
+  GatewayError,
+  SUPPORTED_CURRENCIES,
+  EXTERNAL_TEST_DECLINES,
+  MAX_AMOUNT,
+  MAX_FAILED_AUTH_ATTEMPTS,
+  AUTH_LOCKOUT_MS,
+};
