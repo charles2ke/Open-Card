@@ -89,6 +89,7 @@ class Gateway {
     this.accountsByFingerprint = new Map();
     this.tokens = new Map();
     this.tokenExpiryQueue = []; // tokens still holding card data, oldest first
+    this.tokenExpiryHead = 0;
     this.tokenPurgeTimer = null;
     this.payments = new Map();
     this.idempotency = new Map();
@@ -227,19 +228,24 @@ class Gateway {
   purgeExpiredTokens() {
     const nowMs = this.now().getTime();
     const queue = this.tokenExpiryQueue;
-    let count = 0;
-    while (count < queue.length && (queue[count].secret === null || nowMs > queue[count].expiresAt)) {
-      queue[count].secret = null;
-      count += 1;
+    let head = this.tokenExpiryHead;
+    while (head < queue.length && (queue[head].secret === null || nowMs > queue[head].expiresAt)) {
+      queue[head].secret = null;
+      queue[head] = undefined;
+      head += 1;
     }
-    if (count) queue.splice(0, count);
+    if (head && head * 2 >= queue.length) {
+      this.tokenExpiryQueue = queue.slice(head);
+      head = 0;
+    }
+    this.tokenExpiryHead = head;
   }
 
   // Runs purgeExpiredTokens when the oldest token expires, so card data is
   // erased even if no further requests arrive.
   scheduleTokenPurge() {
-    if (this.tokenPurgeTimer || !this.tokenExpiryQueue.length) return;
-    const delay = Math.max(0, this.tokenExpiryQueue[0].expiresAt - this.now().getTime()) + 1;
+    if (this.tokenPurgeTimer || this.tokenExpiryHead === this.tokenExpiryQueue.length) return;
+    const delay = Math.max(0, this.tokenExpiryQueue[this.tokenExpiryHead].expiresAt - this.now().getTime()) + 1;
     this.tokenPurgeTimer = setTimeout(() => {
       this.tokenPurgeTimer = null;
       this.purgeExpiredTokens();

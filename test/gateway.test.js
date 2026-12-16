@@ -104,14 +104,53 @@ test('a timer erases the card data of expired tokens without further requests', 
     assert.equal(timer.delay, 15 * 60 * 1000 + 1);
     assert.equal(timer.unrefed, true);
     assert.ok(gateway.tokens.get(token.id).secret);
-    now = new Date(now.getTime() + timer.delay);
+    now = new Date(now.getTime() + 1000);
+    const later = gateway.createToken({ number: '4242424242424242', expMonth: 1, expYear: 2030, cvc: '123' });
+    now = new Date(Date.parse(token.expiresAt) + 1);
     timer.callback();
     assert.equal(gateway.tokens.get(token.id).secret, null);
+    assert.ok(gateway.tokens.get(later.id).secret);
+    assert.equal(timer.delay, 1000);
+    now = new Date(now.getTime() + timer.delay);
+    timer.callback();
+    assert.equal(gateway.tokens.get(later.id).secret, null);
     assert.equal(gateway.tokenExpiryQueue.length, 0);
     assert.equal(gateway.tokenPurgeTimer, null);
   } finally {
     global.setTimeout = originalSetTimeout;
   }
+});
+
+test('expiry queue advances without shifting live tokens and compacts after removals', () => {
+  let now = new Date(Date.UTC(2026, 0, 1));
+  const gateway = new Gateway({ now: () => now });
+  const details = { number: '4242424242424242', expMonth: 1, expYear: 2030, cvc: '123' };
+  const tokens = [];
+  for (let i = 0; i < 4; i += 1) {
+    tokens.push(gateway.createToken(details));
+    now = new Date(now.getTime() + 1000);
+  }
+  const queue = gateway.tokenExpiryQueue;
+  now = new Date(Date.parse(tokens[0].expiresAt));
+  gateway.purgeExpiredTokens();
+  assert.ok(gateway.tokens.get(tokens[0].id).secret);
+  now = new Date(now.getTime() + 1);
+  gateway.purgeExpiredTokens();
+  assert.equal(gateway.tokens.get(tokens[0].id).secret, null);
+  assert.strictEqual(gateway.tokenExpiryQueue, queue);
+  assert.equal(gateway.tokenExpiryHead, 1);
+  assert.ok(gateway.tokens.get(tokens[1].id).secret);
+
+  now = new Date(Date.parse(tokens[1].expiresAt) + 1);
+  gateway.purgeExpiredTokens();
+  assert.notStrictEqual(gateway.tokenExpiryQueue, queue);
+  assert.equal(gateway.tokenExpiryHead, 0);
+  assert.deepEqual(gateway.tokenExpiryQueue.map((token) => token.id), tokens.slice(2).map((token) => token.id));
+  now = new Date(Date.parse(tokens[3].expiresAt) + 1);
+  gateway.purgeExpiredTokens();
+  assert.equal(gateway.tokenExpiryQueue.length, 0);
+  assert.equal(gateway.tokenExpiryHead, 0);
+  assert.ok(tokens.every((token) => gateway.tokens.get(token.id).secret === null));
 });
 
 test('tokenized cards cannot be charged after their expiry month', () => {
