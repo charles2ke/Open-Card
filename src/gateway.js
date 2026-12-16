@@ -157,16 +157,14 @@ class Gateway {
   recordAuthFailure(reason, scope) {
     const key = this.currentSource() || 'unknown';
     const nowMs = this.now().getTime();
-    let record = this.authFailures.get(key);
-    if (!record || nowMs - record.firstAt > AUTH_LOCKOUT_MS) {
-      record = { count: 0, firstAt: nowMs, lockedUntil: 0 };
-    }
-    record.count += 1;
+    const record = this.authFailures.get(key) || { failures: [], lockedUntil: 0 };
+    record.failures = record.failures.filter((at) => nowMs - at <= AUTH_LOCKOUT_MS);
+    record.failures.push(nowMs);
     // Re-insert so the map stays ordered by most recent failure.
     this.authFailures.delete(key);
     this.authFailures.set(key, record);
     this.audit('auth.failed', { reason, scope });
-    if (record.count >= MAX_FAILED_AUTH_ATTEMPTS) {
+    if (record.failures.length >= MAX_FAILED_AUTH_ATTEMPTS) {
       record.lockedUntil = nowMs + AUTH_LOCKOUT_MS;
       this.audit('auth.locked_out', { scope, until: new Date(record.lockedUntil).toISOString() });
     }

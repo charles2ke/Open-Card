@@ -437,6 +437,22 @@ test('failed authentication attempts outside the lockout window are not counted 
   assert.ok(gateway.authenticate(apiKey));
 });
 
+test('lockout counts failures across a rolling window', () => {
+  let now = new Date(Date.UTC(2026, 0, 1));
+  const gateway = new Gateway({ now: () => now, issuerKey: 'a'.repeat(32) });
+  const { apiKey } = gateway.createMerchant({ name: 'Shop' });
+  assertGatewayError(() => gateway.authenticate('wrong'), 401, 'unauthorized');
+  now = new Date(now.getTime() + AUTH_LOCKOUT_MS - 1000);
+  for (let i = 0; i < MAX_FAILED_AUTH_ATTEMPTS - 2; i += 1) {
+    assertGatewayError(() => gateway.authenticateIssuer('wrong'), 401, 'unauthorized');
+  }
+  now = new Date(now.getTime() + 1001);
+  assertGatewayError(() => gateway.authenticate('wrong'), 401, 'unauthorized');
+  assert.ok(gateway.authenticate(apiKey));
+  assertGatewayError(() => gateway.authenticateIssuer('wrong'), 401, 'unauthorized');
+  assertGatewayError(() => gateway.authenticate(apiKey), 429, 'too_many_attempts');
+});
+
 test('card administration requires the issuer key when one is configured', () => {
   assert.throws(() => new Gateway({ issuerKey: 'short' }), /at least 32/);
   for (const invalid of [' ', '\t', '\n', '\x7f', 'é']) {
