@@ -46,7 +46,8 @@ Each entry contains:
 - the event type
 - a UTC timestamp
 - the source address of the request (behind a reverse proxy, set
-  `OPEN_CARD_TRUST_PROXY=1` to use the last `X-Forwarded-For` entry)
+  `OPEN_CARD_TRUST_PROXY=1` and configure `OPEN_CARD_TRUSTED_PROXIES` to use
+  the final `X-Forwarded-For` entry if it is a valid IP from a configured proxy)
 - the affected merchant, card or payment
 - the outcome
 

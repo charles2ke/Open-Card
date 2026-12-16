@@ -37,9 +37,12 @@ Open http://127.0.0.1:3000 for a demo checkout page: click **Create merchant
 | `OPEN_CARD_VAULT_KEY` | 64 hex characters (32 bytes) used to encrypt card data and hash secrets. If unset, a random key is generated on every start. |
 | `OPEN_CARD_ISSUER_KEY` | Issuer key (at least 32 characters) required as `Authorization: Bearer <issuer_key>` on the card administration endpoints. If unset (sandbox mode), those endpoints are open and a warning is printed. |
 | `TLS_CERT_FILE` / `TLS_KEY_FILE` | PEM certificate and private key. When both are set, the server speaks HTTPS (TLS 1.2 or later) instead of plain HTTP. |
-| `OPEN_CARD_TRUST_PROXY` | Set to `1` when running behind a trusted reverse proxy, so the client address in audit entries and lockouts is taken from the last `X-Forwarded-For` entry. |
+| `OPEN_CARD_TRUST_PROXY` | Set to `1` to accept a valid final `X-Forwarded-For` address only from a configured trusted proxy. |
+| `OPEN_CARD_TRUSTED_PROXIES` | Comma-separated exact proxy IP addresses. Only these socket peers may supply `X-Forwarded-For`; IPv4-mapped IPv6 peers match their IPv4 address. |
 
 Issuer keys must use printable, non-space ASCII characters.
+Only the proxy should be able to reach the backend, and it must append or
+replace `X-Forwarded-For` with the client address it observed.
 
 ## Security model
 

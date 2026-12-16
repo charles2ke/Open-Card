@@ -160,6 +160,17 @@ test('startup rejects an explicitly empty issuer key', () => {
   assert.match(result.stderr, /Issuer key must be a string of at least 32 characters/);
 });
 
+test('startup rejects invalid trusted proxy addresses', () => {
+  const env = { ...process.env, OPEN_CARD_TRUST_PROXY: '1', OPEN_CARD_TRUSTED_PROXIES: '127.0.0.1,invalid' };
+  delete env.OPEN_CARD_ISSUER_KEY;
+  const result = spawnSync(process.execPath, [path.join(__dirname, '../src/server.js')], {
+    env, encoding: 'utf8', timeout: 2000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /trustedProxies must be an array of IP addresses/);
+});
+
 test('card administration endpoints require the issuer key when configured', async () => {
   const issuerKey = 'ik_test_' + 'b'.repeat(32);
   await withServer({ gateway: new Gateway({ issuerKey }) }, async (url) => {
@@ -196,15 +207,26 @@ test('audit entries record the client address and repeated failures are locked o
 });
 
 test('the client address is taken from X-Forwarded-For only behind a trusted proxy', async () => {
-  const headers = { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.1, 203.0.113.5' };
-  for (const [trustProxy, expected] of [[true, '203.0.113.5'], [false, undefined]]) {
-    await withServer({ trustProxy }, async (url, srv) => {
-      await fetch(url + '/v1/merchants', { method: 'POST', headers, body: JSON.stringify({ name: 'Shop' }) });
-      const { source } = srv.gateway.auditLog[0];
-      if (expected) assert.equal(source, expected);
-      else assert.notEqual(source, '203.0.113.5');
+  for (const [trustProxy, trustedProxies, forwarded, expected] of [
+    [true, ['127.0.0.1'], '198.51.100.1, 203.0.113.5', '203.0.113.5'],
+    [true, ['127.0.0.1'], '198.51.100.1, 2001:db8::1', '2001:db8::1'],
+    [false, ['127.0.0.1'], '198.51.100.1, 203.0.113.5', null],
+    [true, ['192.0.2.1'], '198.51.100.1, 203.0.113.5', null],
+    [true, [], '198.51.100.1, 203.0.113.5', null],
+    [true, ['127.0.0.1'], '198.51.100.1, invalid', null],
+    [true, ['127.0.0.1'], '198.51.100.1, ', null],
+    [true, ['127.0.0.1'], 'fe80::1%eth0', null],
+  ]) {
+    await withServer({ trustProxy, trustedProxies }, async (url, srv) => {
+      await fetch(url + '/v1/merchants', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': forwarded },
+        body: JSON.stringify({ name: 'Shop' }),
+      });
+      assert.equal(srv.gateway.auditLog[0].source, expected || '127.0.0.1');
     });
   }
+  assert.throws(() => createServer({ trustProxy: true, trustedProxies: ['not-an-ip'] }), /IP addresses/);
 });
 
 test('serves HTTPS with TLS 1.2 or later when a certificate is provided', async (t) => {

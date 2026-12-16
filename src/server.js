@@ -4,6 +4,7 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
+const net = require('net');
 const { Gateway, GatewayError } = require('./gateway');
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -81,12 +82,17 @@ function bearer(req) {
 
 // The client's address. Behind a trusted reverse proxy, the last
 // X-Forwarded-For entry is the address the proxy itself saw.
-function sourceAddress(req, trustProxy) {
-  if (trustProxy) {
-    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',').map((s) => s.trim()).filter(Boolean);
-    if (forwarded.length) return forwarded[forwarded.length - 1].slice(0, 64);
+function normalizeProxyAddress(address) {
+  return address.startsWith('::ffff:') && net.isIP(address.slice(7)) === 4 ? address.slice(7) : address;
+}
+
+function sourceAddress(req, trustProxy, trustedProxies) {
+  const peer = req.socket.remoteAddress;
+  if (trustProxy && peer && trustedProxies.has(normalizeProxyAddress(peer))) {
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',').pop().trim();
+    if (!forwarded.includes('%') && net.isIP(forwarded)) return forwarded;
   }
-  return req.socket.remoteAddress;
+  return peer;
 }
 
 // Route table: [method, pattern, handler(ctx)] where ctx contains the
@@ -132,7 +138,11 @@ const routes = [
 ];
 
 // Pass `tls: { key, cert }` to serve HTTPS (TLS 1.2 or later) directly.
-function createServer({ gateway = new Gateway(), tls, trustProxy = false } = {}) {
+function createServer({ gateway = new Gateway(), tls, trustProxy = false, trustedProxies = [] } = {}) {
+  if (!Array.isArray(trustedProxies) || trustedProxies.some((address) => typeof address !== 'string' || !net.isIP(address))) {
+    throw new Error('trustedProxies must be an array of IP addresses.');
+  }
+  const proxyAddresses = new Set(trustedProxies.map(normalizeProxyAddress));
   const handle = async (req, res) => {
     try {
       const { pathname } = new URL(req.url, 'http://localhost');
@@ -160,7 +170,7 @@ function createServer({ gateway = new Gateway(), tls, trustProxy = false } = {})
         const body = req.method === 'POST' ? await readJson(req) : {};
         const auth = () => gateway.authenticate(bearer(req));
         const issuerAuth = () => gateway.authenticateIssuer(bearer(req));
-        const [status, result] = gateway.runInContext({ source: sourceAddress(req, trustProxy) }, () =>
+        const [status, result] = gateway.runInContext({ source: sourceAddress(req, trustProxy, proxyAddresses) }, () =>
           handler({ gateway, req, body, auth, issuerAuth, params: match.slice(1) }));
         send(res, status, result);
         return;
@@ -193,7 +203,9 @@ if (require.main === module) {
   }
   const tls = TLS_CERT_FILE ? { cert: fs.readFileSync(TLS_CERT_FILE), key: fs.readFileSync(TLS_KEY_FILE) } : undefined;
   const trustProxy = process.env.OPEN_CARD_TRUST_PROXY === '1';
-  createServer({ gateway, tls, trustProxy }).listen(port, host, () => {
+  const trustedProxies = process.env.OPEN_CARD_TRUSTED_PROXIES === undefined
+    ? [] : process.env.OPEN_CARD_TRUSTED_PROXIES.split(',').map((address) => address.trim());
+  createServer({ gateway, tls, trustProxy, trustedProxies }).listen(port, host, () => {
     console.log(`Open-Card gateway (sandbox) listening on ${tls ? 'https' : 'http'}://${host}:${port}`);
     if (!gateway.issuerKeyHash) {
       console.warn('Warning: OPEN_CARD_ISSUER_KEY is not set; card administration endpoints are unauthenticated.');
