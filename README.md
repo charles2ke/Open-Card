@@ -35,6 +35,9 @@ Open http://127.0.0.1:3000 for a demo checkout page: click **Create merchant
 | --- | --- |
 | `PORT` / `HOST` | Listen address (default `127.0.0.1:3000`). |
 | `OPEN_CARD_VAULT_KEY` | 64 hex characters (32 bytes) used to encrypt card data and hash secrets. If unset, a random key is generated on every start. |
+| `OPEN_CARD_ISSUER_KEY` | Issuer key (at least 32 characters) required as `Authorization: Bearer <issuer_key>` on the card administration endpoints. If unset (sandbox mode), those endpoints are open and a warning is printed. |
+| `TLS_CERT_FILE` / `TLS_KEY_FILE` | PEM certificate and private key. When both are set, the server speaks HTTPS (TLS 1.2 or later) instead of plain HTTP. |
+| `OPEN_CARD_TRUST_PROXY` | Set to `1` when running behind a trusted reverse proxy, so the client address in audit entries and lockouts is taken from the last `X-Forwarded-For` entry. |
 
 ## Security model
 
@@ -48,11 +51,17 @@ Open http://127.0.0.1:3000 for a demo checkout page: click **Create merchant
 - Merchants can only access their own payments.
 - An Open-Card card is blocked after 5 consecutive incorrect CVC attempts
   (unblock it with `POST /v1/cards/:id/unblock`).
+- A client address is locked out for 30 minutes (`429 too_many_attempts`)
+  after 10 failed authentication attempts.
+- Card administration endpoints require the issuer key when
+  `OPEN_CARD_ISSUER_KEY` is set.
 - Security-relevant events (failed authentication, card blocks, payment
   authorizations, declines, captures, voids and refunds) are written to an
-  audit trail, printed as JSON lines on stdout by `npm start`. Audit entries
-  never contain card numbers, CVCs or API keys.
-- Responses include `Strict-Transport-Security`; run the gateway behind a TLS
+  audit trail, printed as JSON lines on stdout by `npm start`. Entries include
+  the client's source address and never contain card numbers, CVCs or API keys.
+- Token records are deleted 24 hours after they expire.
+- Responses include `Strict-Transport-Security`; serve HTTPS directly with
+  `TLS_CERT_FILE` / `TLS_KEY_FILE`, or run the gateway behind a TLS
   terminating proxy.
 
 ## API
@@ -60,14 +69,16 @@ Open http://127.0.0.1:3000 for a demo checkout page: click **Create merchant
 All request and response bodies are JSON. Amounts are integers in minor units
 (e.g. `2500` = 25.00). Supported currencies: `USD`, `EUR`, `GBP`, `KES`,
 `NGN`, `ZAR`. Merchant endpoints require `Authorization: Bearer <api_key>`.
+Issuer endpoints require `Authorization: Bearer <issuer_key>` when
+`OPEN_CARD_ISSUER_KEY` is set and are open otherwise (sandbox mode).
 
 | Method & path | Auth | Description |
 | --- | --- | --- |
 | `GET /health` | – | Health check. |
 | `POST /v1/merchants` | – | `{ name }` → `{ merchant, apiKey }`. |
-| `POST /v1/cards` | – | Issue an Open-Card: `{ holderName, creditLimit?, currency? }` → card incl. `number` and `cvc` (shown once). |
-| `GET /v1/cards/:id` | – | Card status, balance, holds and available credit. |
-| `POST /v1/cards/:id/block` / `unblock` | – | Block or unblock a card. |
+| `POST /v1/cards` | issuer | Issue an Open-Card: `{ holderName, creditLimit?, currency? }` → card incl. `number` and `cvc` (shown once). |
+| `GET /v1/cards/:id` | issuer | Card status, balance, holds and available credit. |
+| `POST /v1/cards/:id/block` / `unblock` | issuer | Block or unblock a card. |
 | `POST /v1/tokens` | – | Tokenize a card: `{ number, expMonth, expYear, cvc }` → `{ id: "tok_…" }`. |
 | `POST /v1/payments` | merchant | `{ amount, currency, token \| card, capture?, description? }`. Optional `Idempotency-Key` header. Returns `201`, or `402` if declined. |
 | `GET /v1/payments` | merchant | List the merchant's payments. |

@@ -1,6 +1,7 @@
 'use strict';
 
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const { Gateway, GatewayError } = require('./gateway');
@@ -78,15 +79,33 @@ function bearer(req) {
   return match ? match[1] : undefined;
 }
 
+// The client's address. Behind a trusted reverse proxy, the last
+// X-Forwarded-For entry is the address the proxy itself saw.
+function sourceAddress(req, trustProxy) {
+  if (trustProxy) {
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',').map((s) => s.trim()).filter(Boolean);
+    if (forwarded.length) return forwarded[forwarded.length - 1].slice(0, 64);
+  }
+  return req.socket.remoteAddress;
+}
+
 // Route table: [method, pattern, handler(ctx)] where ctx contains the
-// gateway, request, params, parsed body and an `auth()` helper.
+// gateway, request, params, parsed body and `auth()` / `issuerAuth()` helpers.
 const routes = [
   ['GET', /^\/health$/, () => [200, { status: 'ok' }]],
   ['POST', /^\/v1\/merchants$/, ({ gateway, body }) => [201, gateway.createMerchant(body)]],
-  ['POST', /^\/v1\/cards$/, ({ gateway, body }) => [201, gateway.issueCard(body)]],
-  ['GET', /^\/v1\/cards\/([\w]+)$/, ({ gateway, params }) => [200, gateway.getCard(params[0])]],
-  ['POST', /^\/v1\/cards\/([\w]+)\/block$/, ({ gateway, params }) => [200, gateway.setCardStatus(params[0], 'blocked')]],
-  ['POST', /^\/v1\/cards\/([\w]+)\/unblock$/, ({ gateway, params }) => [200, gateway.setCardStatus(params[0], 'active')]],
+  ['POST', /^\/v1\/cards$/, ({ gateway, body, issuerAuth }) => (issuerAuth(), [201, gateway.issueCard(body)])],
+  ['GET', /^\/v1\/cards\/([\w]+)$/, ({ gateway, params, issuerAuth }) => (issuerAuth(), [200, gateway.getCard(params[0])])],
+  [
+    'POST',
+    /^\/v1\/cards\/([\w]+)\/block$/,
+    ({ gateway, params, issuerAuth }) => (issuerAuth(), [200, gateway.setCardStatus(params[0], 'blocked')]),
+  ],
+  [
+    'POST',
+    /^\/v1\/cards\/([\w]+)\/unblock$/,
+    ({ gateway, params, issuerAuth }) => (issuerAuth(), [200, gateway.setCardStatus(params[0], 'active')]),
+  ],
   ['POST', /^\/v1\/tokens$/, ({ gateway, body }) => [201, gateway.createToken(body)]],
   [
     'POST',
@@ -112,8 +131,9 @@ const routes = [
   ['GET', /^\/v1\/balance$/, ({ gateway, auth }) => [200, gateway.getBalance(auth())]],
 ];
 
-function createServer({ gateway = new Gateway() } = {}) {
-  const server = http.createServer(async (req, res) => {
+// Pass `tls: { key, cert }` to serve HTTPS (TLS 1.2 or later) directly.
+function createServer({ gateway = new Gateway(), tls, trustProxy = false } = {}) {
+  const handle = async (req, res) => {
     try {
       const { pathname } = new URL(req.url, 'http://localhost');
 
@@ -139,7 +159,9 @@ function createServer({ gateway = new Gateway() } = {}) {
         }
         const body = req.method === 'POST' ? await readJson(req) : {};
         const auth = () => gateway.authenticate(bearer(req));
-        const [status, result] = handler({ gateway, req, body, auth, params: match.slice(1) });
+        const issuerAuth = () => gateway.authenticateIssuer(bearer(req));
+        const [status, result] = gateway.runInContext({ source: sourceAddress(req, trustProxy) }, () =>
+          handler({ gateway, req, body, auth, issuerAuth, params: match.slice(1) }));
         send(res, status, result);
         return;
       }
@@ -148,7 +170,10 @@ function createServer({ gateway = new Gateway() } = {}) {
     } catch (err) {
       sendError(res, err);
     }
-  });
+  };
+  const server = tls
+    ? https.createServer({ ...tls, minVersion: 'TLSv1.2' }, handle)
+    : http.createServer(handle);
   server.gateway = gateway;
   return server;
 }
@@ -158,9 +183,21 @@ if (require.main === module) {
   const host = process.env.HOST || '127.0.0.1';
   // Emit the audit trail as JSON lines on stdout so it can be shipped to a
   // centralized, tamper-resistant log store (PCI-DSS Req. 10).
-  const gateway = new Gateway({ onAudit: (entry) => console.log(JSON.stringify({ audit: entry })) });
-  createServer({ gateway }).listen(port, host, () => {
-    console.log(`Open-Card gateway (sandbox) listening on http://${host}:${port}`);
+  const gateway = new Gateway({
+    onAudit: (entry) => console.log(JSON.stringify({ audit: entry })),
+    issuerKey: process.env.OPEN_CARD_ISSUER_KEY || undefined,
+  });
+  const { TLS_CERT_FILE, TLS_KEY_FILE } = process.env;
+  if (Boolean(TLS_CERT_FILE) !== Boolean(TLS_KEY_FILE)) {
+    throw new Error('TLS_CERT_FILE and TLS_KEY_FILE must be set together.');
+  }
+  const tls = TLS_CERT_FILE ? { cert: fs.readFileSync(TLS_CERT_FILE), key: fs.readFileSync(TLS_KEY_FILE) } : undefined;
+  const trustProxy = process.env.OPEN_CARD_TRUST_PROXY === '1';
+  createServer({ gateway, tls, trustProxy }).listen(port, host, () => {
+    console.log(`Open-Card gateway (sandbox) listening on ${tls ? 'https' : 'http'}://${host}:${port}`);
+    if (!gateway.issuerKeyHash) {
+      console.warn('Warning: OPEN_CARD_ISSUER_KEY is not set; card administration endpoints are unauthenticated.');
+    }
   });
 }
 

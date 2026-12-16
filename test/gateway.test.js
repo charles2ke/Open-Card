@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { Gateway, GatewayError } = require('../src/gateway');
+const { Gateway, GatewayError, MAX_FAILED_AUTH_ATTEMPTS, AUTH_LOCKOUT_MS } = require('../src/gateway');
 const { Vault } = require('../src/vault');
 
 function setup() {
@@ -403,4 +403,76 @@ test('security-relevant events are written to the audit trail without card data 
   assert.ok(!serialized.includes(apiKey));
   assert.ok(!serialized.includes('sk_test_wrong'));
   assert.ok(!/"cvc"/.test(serialized));
+});
+
+test('a source address is locked out after too many failed authentication attempts', () => {
+  let now = new Date(Date.UTC(2026, 0, 1));
+  const gateway = new Gateway({ now: () => now });
+  const { merchant, apiKey } = gateway.createMerchant({ name: 'Shop' });
+  const attacker = (fn) => gateway.runInContext({ source: '203.0.113.9' }, fn);
+  for (let i = 0; i < MAX_FAILED_AUTH_ATTEMPTS; i += 1) {
+    assertGatewayError(() => attacker(() => gateway.authenticate('sk_test_wrong')), 401, 'unauthorized');
+  }
+  // Locked out, even with a valid key; other sources are not affected.
+  assertGatewayError(() => attacker(() => gateway.authenticate(apiKey)), 429, 'too_many_attempts');
+  assert.equal(gateway.runInContext({ source: '198.51.100.1' }, () => gateway.authenticate(apiKey)).id, merchant.id);
+  const lockouts = gateway.auditLog.filter((e) => e.type === 'auth.locked_out');
+  assert.equal(lockouts.length, 1);
+  assert.equal(lockouts[0].source, '203.0.113.9');
+
+  now = new Date(now.getTime() + AUTH_LOCKOUT_MS + 1);
+  assert.equal(attacker(() => gateway.authenticate(apiKey)).id, merchant.id);
+  assertGatewayError(() => attacker(() => gateway.authenticate('sk_test_wrong')), 401, 'unauthorized');
+});
+
+test('failed authentication attempts outside the lockout window are not counted together', () => {
+  let now = new Date(Date.UTC(2026, 0, 1));
+  const gateway = new Gateway({ now: () => now });
+  const { apiKey } = gateway.createMerchant({ name: 'Shop' });
+  for (let i = 0; i < MAX_FAILED_AUTH_ATTEMPTS - 1; i += 1) {
+    assert.throws(() => gateway.authenticate('sk_test_wrong'));
+  }
+  now = new Date(now.getTime() + AUTH_LOCKOUT_MS + 1);
+  assert.throws(() => gateway.authenticate('sk_test_wrong'));
+  assert.ok(gateway.authenticate(apiKey));
+});
+
+test('card administration requires the issuer key when one is configured', () => {
+  assert.throws(() => new Gateway({ issuerKey: 'short' }), /at least 32/);
+  const open = new Gateway();
+  assert.equal(open.authenticateIssuer(undefined), undefined);
+
+  const issuerKey = 'ik_test_' + 'a'.repeat(32);
+  const gateway = new Gateway({ issuerKey });
+  assert.equal(gateway.authenticateIssuer(issuerKey), undefined);
+  assertGatewayError(() => gateway.authenticateIssuer(undefined), 401, 'unauthorized');
+  assertGatewayError(() => gateway.authenticateIssuer('ik_test_wrong'), 401, 'unauthorized');
+  const failures = gateway.auditLog.filter((e) => e.type === 'auth.failed');
+  assert.deepEqual(failures.map(({ reason, scope }) => ({ reason, scope })), [
+    { reason: 'missing_issuer_key', scope: 'issuer' },
+    { reason: 'invalid_issuer_key', scope: 'issuer' },
+  ]);
+  assert.ok(!JSON.stringify(gateway.auditLog).includes(issuerKey));
+});
+
+test('audit entries include the source address of the request', () => {
+  const gateway = new Gateway();
+  gateway.runInContext({ source: '192.0.2.7' }, () => gateway.createMerchant({ name: 'Shop' }));
+  gateway.createMerchant({ name: 'Other' });
+  assert.equal(gateway.auditLog[0].source, '192.0.2.7');
+  assert.equal('source' in gateway.auditLog[1], false);
+});
+
+test('token records are deleted a day after they expire', () => {
+  let now = new Date(Date.UTC(2026, 0, 1));
+  const gateway = new Gateway({ now: () => now });
+  const { merchant } = gateway.createMerchant({ name: 'Shop' });
+  const old = gateway.createToken({ number: '4242424242424242', expMonth: 1, expYear: 2030, cvc: '123' });
+  now = new Date(Date.parse(old.expiresAt) + 60 * 60 * 1000);
+  assertGatewayError(() => gateway.createPayment(merchant, { amount: 100, currency: 'USD', token: old.id }), 400, 'token_expired');
+  now = new Date(Date.parse(old.expiresAt) + 24 * 60 * 60 * 1000 + 1);
+  const fresh = gateway.createToken({ number: '4242424242424242', expMonth: 1, expYear: 2030, cvc: '123' });
+  assert.equal(gateway.tokens.has(old.id), false);
+  assert.ok(gateway.tokens.get(fresh.id).secret);
+  assertGatewayError(() => gateway.createPayment(merchant, { amount: 100, currency: 'USD', token: old.id }), 400, 'invalid_token');
 });

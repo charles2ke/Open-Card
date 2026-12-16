@@ -20,20 +20,21 @@ This document does three things:
 
 | PCI-DSS v4.0 | Control in Open-Card |
 | --- | --- |
-| 3.2.1 – keep stored account data to a minimum | Tokens are single use and expire after 15 minutes. Open-Card erases the encrypted card number and CVC as soon as a token is charged **or** expires. A timer runs `Gateway#purgeExpiredTokens` when the oldest token expires, so the data is erased even if no further requests arrive. |
+| 3.2.1 – keep stored account data to a minimum | Tokens are single use and expire after 15 minutes. Open-Card erases the encrypted card number and CVC as soon as a token is charged **or** expires. A timer runs `Gateway#purgeExpiredTokens` when the oldest token expires, so the data is erased even if no further requests arrive. The remaining token record (brand, last 4 digits, expiry and HMAC fingerprint) is deleted 24 hours after the token expires. |
 | 3.3.1 – no sensitive authentication data after authorization | Open-Card does not keep the CVC of an external card after authorization, either as plain text or as a hash. The CVC is also left out of the `Idempotency-Key` request fingerprint. As the issuer of Open-Card cards, Open-Card keeps a keyed HMAC-SHA256 hash of each issued CVC so it can verify that CVC (see 3.3.3). |
 | 3.4.1 – mask PAN when displayed | API responses, the checkout page and the audit trail show only the brand, the last 4 digits and the expiry date. |
 | 3.5.1 – make PAN unreadable wherever it is stored | Token data is encrypted with AES-256-GCM. Issued card numbers are stored as keyed HMAC-SHA256 fingerprints (`src/vault.js`). |
-| 4.2.1 – use strong cryptography in transit | Every response includes a `Strict-Transport-Security` header. TLS itself must be terminated in front of the app (see the gaps below). |
+| 4.2.1 – use strong cryptography in transit | Every response includes a `Strict-Transport-Security` header. When `TLS_CERT_FILE` and `TLS_KEY_FILE` are set, the server speaks HTTPS and refuses protocol versions older than TLS 1.2. Otherwise TLS must be terminated by a proxy in front of the app. |
 | 6.2.4 – prevent common software attacks | Strict input validation and a JSON body size limit. Responses include `Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`. |
-| 7.2 – limit access to need to know | Merchants can read and change only their own payments. |
-| 8.3.1 / 8.6.3 – authenticate users | Merchant API keys are random 192-bit secrets. Each key is shown once and stored only as a keyed hash. |
-| 10.2.1 / 10.2.2 – keep audit logs | The audit trail (`Gateway#audit`) records security-relevant events (see the list below this table). Entries never include full card numbers, CVCs or API keys. `npm start` writes each entry to stdout as a JSON line (`{"audit": {...}}`), so the entries can be sent to a central log store. |
+| 7.2 – limit access to need to know | Merchants can read and change only their own payments. When `OPEN_CARD_ISSUER_KEY` is set, the card administration endpoints (`POST /v1/cards`, `GET /v1/cards/:id`, `POST /v1/cards/:id/block\|unblock`) require the issuer key. |
+| 8.3.1 / 8.6.3 – authenticate users | Merchant API keys are random 192-bit secrets. Each key is shown once and stored only as a keyed hash. The issuer key must be at least 32 characters, is held only as a keyed hash and is compared in constant time. |
+| 8.3.4 – lock out repeated failed authentication | After 10 failed authentication attempts (merchant or issuer) within 30 minutes, the client's source address is locked out for 30 minutes and receives `429 too_many_attempts`. The lockout is written to the audit trail (`auth.locked_out`). |
+| 10.2.1 / 10.2.2 – keep audit logs | The audit trail (`Gateway#audit`) records security-relevant events (see the list below this table). Entries include the client's source address and never include full card numbers, CVCs or API keys. `npm start` writes each entry to stdout as a JSON line (`{"audit": {...}}`), so the entries can be sent to a central log store. |
 
 The audit trail records these events:
 
 - merchant creation
-- failed API authentication
+- failed API authentication and lockouts
 - card issuing
 - card blocking and unblocking, including the automatic block after 5 wrong CVCs
 - tokenization
@@ -44,6 +45,8 @@ Each entry contains:
 - an id
 - the event type
 - a UTC timestamp
+- the source address of the request (behind a reverse proxy, set
+  `OPEN_CARD_TRUST_PROXY=1` to use the last `X-Forwarded-For` entry)
 - the affected merchant, card or payment
 - the outcome
 
@@ -52,21 +55,17 @@ Each entry contains:
 These gaps must be closed, either in the code or in the hosting environment,
 before a production deployment could pass an assessment:
 
-- **The app does not use TLS (4.2.1).** The server speaks plain HTTP. It must
-  run behind a proxy or load balancer that terminates TLS 1.2 or later.
-- **Card administration does not require authentication (7.2, 8.2, 8.3).**
-  `POST /v1/cards`, `GET /v1/cards/:id` and `POST /v1/cards/:id/block|unblock`
-  have no issuer authentication. There is also no MFA (8.4) and no role-based
-  access.
-- **Failed API authentication is not locked out or rate-limited (8.3.4).**
-  Failures are logged but not throttled.
+- **TLS and issuer authentication are opt-in (4.2.1, 7.2, 8.2, 8.3).** Without
+  `TLS_CERT_FILE` / `TLS_KEY_FILE` the server speaks plain HTTP and must run
+  behind a proxy that terminates TLS 1.2 or later. Without
+  `OPEN_CARD_ISSUER_KEY` the card administration endpoints are open (sandbox
+  mode). A production deployment must set both. There is a single shared
+  issuer key, no MFA (8.4) and no role-based access.
+- **Lockout state is per process and per source address (8.3.4).** It is held
+  in memory, so it is lost on restart and not shared between instances.
 - **Data and logs are kept only in memory (10.3, 10.5.1).** Audit entries are
   held in an in-memory buffer limited to 10,000 entries and printed to stdout.
   The log pipeline must keep them for 12 months and protect them from tampering.
-- **Audit entries do not include the source address of the request (10.2.2).**
-- **Token records are never deleted.** Once the card data is erased, each token
-  still keeps its brand, last 4 digits, expiry and HMAC fingerprint in memory.
-  The process does not remove these records.
 - **Key management is minimal (3.6, 3.7).** `OPEN_CARD_VAULT_KEY` is read from
   the environment. There is no HSM or KMS integration, no key rotation and no
   split knowledge or dual control.
