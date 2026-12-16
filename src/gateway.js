@@ -145,19 +145,43 @@ class Gateway {
   checkAuthLockout() {
     const key = this.currentSource() || 'unknown';
     const record = this.authFailures.get(key);
-    if (!record) return;
     const nowMs = this.now().getTime();
-    if (record.lockedUntil > nowMs) {
-      this.audit('auth.failed', { reason: 'locked_out' });
+    let atCapacity = !record && this.authFailures.size >= MAX_TRACKED_AUTH_SOURCES;
+    if (atCapacity) {
+      for (const entry of this.authFailures.values()) {
+        if (entry.lockedUntil <= nowMs) {
+          atCapacity = false;
+          break;
+        }
+      }
+    }
+    if ((record && record.lockedUntil > nowMs) || atCapacity) {
+      this.audit('auth.failed', { reason: atCapacity ? 'lockout_capacity' : 'locked_out' });
       throw new GatewayError(429, 'too_many_attempts', 'Too many failed authentication attempts. Try again later.');
     }
-    if (record.lockedUntil) this.authFailures.delete(key);
+    if (record && record.lockedUntil) this.authFailures.delete(key);
   }
 
   recordAuthFailure(reason, scope) {
     const key = this.currentSource() || 'unknown';
     const nowMs = this.now().getTime();
-    const record = this.authFailures.get(key) || { failures: [], lockedUntil: 0 };
+    const existing = this.authFailures.get(key);
+    if (!existing && this.authFailures.size >= MAX_TRACKED_AUTH_SOURCES) {
+      let candidate;
+      for (const [source, entry] of this.authFailures) {
+        if (entry.lockedUntil && entry.lockedUntil <= nowMs) {
+          candidate = source;
+          break;
+        }
+        if (!entry.lockedUntil && candidate === undefined) candidate = source;
+      }
+      if (candidate === undefined) {
+        this.audit('auth.failed', { reason: 'lockout_capacity' });
+        throw new GatewayError(429, 'too_many_attempts', 'Too many failed authentication attempts. Try again later.');
+      }
+      this.authFailures.delete(candidate);
+    }
+    const record = existing || { failures: [], lockedUntil: 0 };
     record.failures = record.failures.filter((at) => nowMs - at <= AUTH_LOCKOUT_MS);
     record.failures.push(nowMs);
     // Re-insert so the map stays ordered by most recent failure.
@@ -167,9 +191,6 @@ class Gateway {
     if (record.failures.length >= MAX_FAILED_AUTH_ATTEMPTS) {
       record.lockedUntil = nowMs + AUTH_LOCKOUT_MS;
       this.audit('auth.locked_out', { scope, until: new Date(record.lockedUntil).toISOString() });
-    }
-    while (this.authFailures.size > MAX_TRACKED_AUTH_SOURCES) {
-      this.authFailures.delete(this.authFailures.keys().next().value);
     }
   }
 

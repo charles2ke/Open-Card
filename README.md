@@ -54,7 +54,10 @@ Issuer keys must use printable, non-space ASCII characters.
 - An Open-Card card is blocked after 5 consecutive incorrect CVC attempts
   (unblock it with `POST /v1/cards/:id/unblock`).
 - A client address is locked out for 30 minutes (`429 too_many_attempts`)
-  after 10 failed authentication attempts.
+  after 10 failed authentication attempts. At the 10,000-source tracking
+  limit, expired or unlocked records are evicted first. If all records are
+  actively locked, authentication from untracked addresses is rejected until
+  a lock expires.
 - Card administration endpoints require the issuer key when
   `OPEN_CARD_ISSUER_KEY` is set.
 - Security-relevant events (failed authentication, card blocks, payment

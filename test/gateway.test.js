@@ -453,6 +453,30 @@ test('lockout counts failures across a rolling window', () => {
   assertGatewayError(() => gateway.authenticate(apiKey), 429, 'too_many_attempts');
 });
 
+test('active lockouts survive capacity pressure and new sources fail closed', () => {
+  let now = new Date(Date.UTC(2026, 0, 1));
+  const gateway = new Gateway({ now: () => now });
+  const { apiKey } = gateway.createMerchant({ name: 'Shop' });
+  const source = (address, fn) => gateway.runInContext({ source: address }, fn);
+  for (let i = 0; i < MAX_FAILED_AUTH_ATTEMPTS; i += 1) {
+    assertGatewayError(() => source('locked', () => gateway.authenticate('wrong')), 401, 'unauthorized');
+  }
+  for (let i = 0; i < 9999; i += 1) {
+    gateway.authFailures.set(`source-${i}`, { failures: [now.getTime()], lockedUntil: 0 });
+  }
+  assertGatewayError(() => source('new', () => gateway.authenticate('wrong')), 401, 'unauthorized');
+  assert.equal(gateway.authFailures.size, 10000);
+  assert.equal(gateway.authFailures.has('source-0'), false);
+  assertGatewayError(() => source('locked', () => gateway.authenticate(apiKey)), 429, 'too_many_attempts');
+  for (const record of gateway.authFailures.values()) record.lockedUntil = now.getTime() + AUTH_LOCKOUT_MS;
+  assertGatewayError(() => source('untracked', () => gateway.authenticate(apiKey)), 429, 'too_many_attempts');
+  assert.equal(gateway.authFailures.size, 10000);
+  now = new Date(now.getTime() + AUTH_LOCKOUT_MS);
+  assert.ok(source('untracked', () => gateway.authenticate(apiKey)));
+  assertGatewayError(() => source('untracked', () => gateway.authenticate('wrong')), 401, 'unauthorized');
+  assert.equal(gateway.authFailures.size, 10000);
+});
+
 test('card administration requires the issuer key when one is configured', () => {
   assert.throws(() => new Gateway({ issuerKey: 'short' }), /at least 32/);
   for (const invalid of [' ', '\t', '\n', '\x7f', 'é']) {
