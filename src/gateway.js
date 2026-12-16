@@ -12,7 +12,7 @@ const TOKEN_RECORD_RETENTION_MS = 24 * 60 * 60 * 1000; // after expiry
 const CARD_VALIDITY_YEARS = 4;
 const MAX_FAILED_CVC_ATTEMPTS = 5;
 const MAX_AUDIT_ENTRIES = 10000; // in-memory buffer; use onAudit to persist events
-const MAX_FAILED_AUTH_ATTEMPTS = 10; // per source address (PCI-DSS Req. 8.3.4)
+const MAX_FAILED_AUTH_ATTEMPTS = 10; // per source address
 const AUTH_LOCKOUT_MS = 30 * 60 * 1000;
 const MAX_TRACKED_AUTH_SOURCES = 10000;
 const MIN_ISSUER_KEY_LENGTH = 32;
@@ -142,7 +142,7 @@ class Gateway {
   // ---- Authentication lockout ------------------------------------------
 
   // Rejects requests from a source address that is locked out after too many
-  // failed authentication attempts (PCI-DSS Req. 8.3.4).
+  // failed authentication attempts.
   checkAuthLockout() {
     const key = this.currentSource() || 'unknown';
     const record = this.authFailures.get(key);

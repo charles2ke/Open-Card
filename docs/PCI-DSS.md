@@ -28,7 +28,7 @@ This document does three things:
 | 6.2.4 – prevent common software attacks | Strict input validation and a JSON body size limit. Responses include `Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`. |
 | 7.2 – limit access to need to know | Merchants can read and change only their own payments. When `OPEN_CARD_ISSUER_KEY` is set, the card administration endpoints (`POST /v1/cards`, `GET /v1/cards/:id`, `POST /v1/cards/:id/block\|unblock`) require the issuer key. |
 | 8.3.1 / 8.6.3 – authenticate users | Merchant API keys are random 192-bit secrets. Each key is shown once and stored only as a keyed hash. The issuer key must be at least 32 characters, is held only as a keyed hash and is compared in constant time. |
-| 8.3.4 – lock out repeated failed authentication | After 10 failed authentication attempts (merchant or issuer) within 30 minutes, the client's source address is locked out for 30 minutes and receives `429 too_many_attempts`. The lockout is written to the audit trail (`auth.locked_out`). |
+| 8.3.4 – lock out repeated failed authentication | Supplementary control only: after 10 failed authentication attempts (merchant or issuer) within 30 minutes, the client's source address is locked out for 30 minutes and receives `429 too_many_attempts`. The lockout is written to the audit trail (`auth.locked_out`). This does not lock the user ID across addresses. |
 | 10.2.1 / 10.2.2 – keep audit logs | The audit trail (`Gateway#audit`) records security-relevant events (see the list below this table). Entries include the client's source address and never include full card numbers, CVCs or API keys. `npm start` writes each entry to stdout as a JSON line (`{"audit": {...}}`), so the entries can be sent to a central log store. |
 
 The audit trail records these events:
@@ -62,8 +62,10 @@ before a production deployment could pass an assessment:
   `OPEN_CARD_ISSUER_KEY` the card administration endpoints are open (sandbox
   mode). A production deployment must set both. There is a single shared
   issuer key, no MFA (8.4) and no role-based access.
-- **Lockout state is per process and per source address (8.3.4).** It is held
-  in memory, so it is lost on restart and not shared between instances.
+- **Account-based lockout is missing (8.3.4).** Source-address throttling is
+  supplementary: it affects everyone sharing an address and does not lock a
+  user ID across addresses. Its state is held in memory per process, so it is
+  lost on restart and not shared between instances.
 - **Data and logs are kept only in memory (10.3, 10.5.1).** Audit entries are
   held in an in-memory buffer limited to 10,000 entries and printed to stdout.
   The log pipeline must keep them for 12 months and protect them from tampering.
