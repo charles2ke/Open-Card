@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -148,6 +148,17 @@ async function withServer(options, fn) {
     await new Promise((resolve) => srv.close(resolve));
   }
 }
+
+test('startup rejects an explicitly empty issuer key', () => {
+  const result = spawnSync(process.execPath, [path.join(__dirname, '../src/server.js')], {
+    env: { ...process.env, OPEN_CARD_ISSUER_KEY: '' },
+    encoding: 'utf8',
+    timeout: 2000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Issuer key must be a string of at least 32 characters/);
+});
 
 test('card administration endpoints require the issuer key when configured', async () => {
   const issuerKey = 'ik_test_' + 'b'.repeat(32);

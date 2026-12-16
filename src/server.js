@@ -185,7 +185,7 @@ if (require.main === module) {
   // centralized, tamper-resistant log store (PCI-DSS Req. 10).
   const gateway = new Gateway({
     onAudit: (entry) => console.log(JSON.stringify({ audit: entry })),
-    issuerKey: process.env.OPEN_CARD_ISSUER_KEY || undefined,
+    issuerKey: process.env.OPEN_CARD_ISSUER_KEY,
   });
   const { TLS_CERT_FILE, TLS_KEY_FILE } = process.env;
   if (Boolean(TLS_CERT_FILE) !== Boolean(TLS_KEY_FILE)) {
