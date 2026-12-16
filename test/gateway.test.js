@@ -439,6 +439,10 @@ test('failed authentication attempts outside the lockout window are not counted 
 
 test('card administration requires the issuer key when one is configured', () => {
   assert.throws(() => new Gateway({ issuerKey: 'short' }), /at least 32/);
+  for (const invalid of [' ', '\t', '\n', '\x7f', 'é']) {
+    assert.throws(() => new Gateway({ issuerKey: 'a'.repeat(32) + invalid }), /printable non-space ASCII/);
+  }
+  assert.doesNotThrow(() => new Gateway({ issuerKey: '!'.repeat(31) + '~' }));
   const open = new Gateway();
   assert.equal(open.authenticateIssuer(undefined), undefined);
 

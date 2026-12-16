@@ -39,6 +39,8 @@ Open http://127.0.0.1:3000 for a demo checkout page: click **Create merchant
 | `TLS_CERT_FILE` / `TLS_KEY_FILE` | PEM certificate and private key. When both are set, the server speaks HTTPS (TLS 1.2 or later) instead of plain HTTP. |
 | `OPEN_CARD_TRUST_PROXY` | Set to `1` when running behind a trusted reverse proxy, so the client address in audit entries and lockouts is taken from the last `X-Forwarded-For` entry. |
 
+Issuer keys must use printable, non-space ASCII characters.
+
 ## Security model
 
 - Card numbers in tokens are encrypted with AES-256-GCM and are erased as soon

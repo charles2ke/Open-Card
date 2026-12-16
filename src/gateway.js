@@ -85,8 +85,9 @@ function optionalString(value, field, max = 255) {
 //  * a simulator for external networks (Visa, Mastercard, Amex, Discover).
 class Gateway {
   constructor({ vault = new Vault(), now = () => new Date(), onAudit = () => {}, issuerKey } = {}) {
-    if (issuerKey !== undefined && (typeof issuerKey !== 'string' || issuerKey.length < MIN_ISSUER_KEY_LENGTH)) {
-      throw new Error(`Issuer key must be a string of at least ${MIN_ISSUER_KEY_LENGTH} characters.`);
+    if (issuerKey !== undefined && (typeof issuerKey !== 'string' || issuerKey.length < MIN_ISSUER_KEY_LENGTH
+      || /[^\x21-\x7e]/.test(issuerKey))) {
+      throw new Error(`Issuer key must be a string of at least ${MIN_ISSUER_KEY_LENGTH} characters using printable non-space ASCII.`);
     }
     this.vault = vault;
     this.now = now;
