@@ -90,16 +90,28 @@ test('expired tokens no longer retain the encrypted card number and CVC', () => 
   assert.ok(gateway.tokens.get(fresh.id).secret);
 });
 
-test('a timer erases the card data of expired tokens without further requests', (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
-  const gateway = new Gateway();
-  const token = gateway.createToken({ number: '4242424242424242', expMonth: 1, expYear: 2030, cvc: '123' });
-  t.mock.timers.tick(14 * 60 * 1000);
-  assert.ok(gateway.tokens.get(token.id).secret);
-  t.mock.timers.tick(2 * 60 * 1000);
-  assert.equal(gateway.tokens.get(token.id).secret, null);
-  assert.equal(gateway.tokenExpiryQueue.length, 0);
-  assert.equal(gateway.tokenPurgeTimer, null);
+test('a timer erases the card data of expired tokens without further requests', () => {
+  let now = new Date(Date.UTC(2026, 0, 1));
+  const originalSetTimeout = global.setTimeout;
+  let timer;
+  global.setTimeout = (callback, delay) => {
+    timer = { callback, delay, unref() { this.unrefed = true; } };
+    return timer;
+  };
+  try {
+    const gateway = new Gateway({ now: () => now });
+    const token = gateway.createToken({ number: '4242424242424242', expMonth: 1, expYear: 2030, cvc: '123' });
+    assert.equal(timer.delay, 15 * 60 * 1000 + 1);
+    assert.equal(timer.unrefed, true);
+    assert.ok(gateway.tokens.get(token.id).secret);
+    now = new Date(now.getTime() + timer.delay);
+    timer.callback();
+    assert.equal(gateway.tokens.get(token.id).secret, null);
+    assert.equal(gateway.tokenExpiryQueue.length, 0);
+    assert.equal(gateway.tokenPurgeTimer, null);
+  } finally {
+    global.setTimeout = originalSetTimeout;
+  }
 });
 
 test('tokenized cards cannot be charged after their expiry month', () => {
