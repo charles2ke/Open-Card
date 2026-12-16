@@ -49,6 +49,11 @@ test('health check and checkout page', async () => {
   assert.match(page.headers.get('strict-transport-security'), /max-age=\d+/);
 });
 
+test('slow clients are timed out', () => {
+  assert.equal(server.headersTimeout, 10000);
+  assert.equal(server.requestTimeout, 30000);
+});
+
 test('full payment flow over HTTP', async () => {
   const merchant = await call('POST', '/v1/merchants', { body: { name: 'HTTP Shop' } });
   assert.equal(merchant.status, 201);

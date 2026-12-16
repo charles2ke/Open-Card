@@ -54,8 +54,13 @@ replace `X-Forwarded-For` with the client address it observed.
 - API responses never contain full card numbers — only brand, last 4 digits and
   expiry.
 - Merchants can only access their own payments.
-- An Open-Card card is blocked after 5 consecutive incorrect CVC attempts
-  (unblock it with `POST /v1/cards/:id/unblock`).
+- An Open-Card card is blocked after 5 consecutive failed verifications —
+  incorrect CVCs and wrong expiry dates count together (unblock it with
+  `POST /v1/cards/:id/unblock`). This also means anyone who knows a card
+  number can get that card blocked.
+- Clients that take longer than 10 seconds to send request headers, or 30
+  seconds to send a whole request, are disconnected. Node.js checks these
+  timeouts periodically, so a connection may stay open somewhat longer.
 - A client address is locked out for 30 minutes (`429 too_many_attempts`)
   after 10 failed authentication attempts. At the 10,000-source tracking
   limit, expired or unlocked records are evicted first. If all records are

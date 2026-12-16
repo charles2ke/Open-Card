@@ -8,6 +8,8 @@ const net = require('net');
 const { Gateway, GatewayError } = require('./gateway');
 
 const MAX_BODY_BYTES = 64 * 1024;
+const HEADERS_TIMEOUT_MS = 10 * 1000;
+const REQUEST_TIMEOUT_MS = 30 * 1000;
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const STATIC_FILES = {
   '/': { file: 'index.html', type: 'text/html; charset=utf-8' },
@@ -184,6 +186,9 @@ function createServer({ gateway = new Gateway(), tls, trustProxy = false, truste
   const server = tls
     ? https.createServer({ ...tls, minVersion: 'TLSv1.2' }, handle)
     : http.createServer(handle);
+  // Drop clients that send headers or bodies too slowly (slowloris).
+  server.headersTimeout = HEADERS_TIMEOUT_MS;
+  server.requestTimeout = REQUEST_TIMEOUT_MS;
   server.gateway = gateway;
   return server;
 }
