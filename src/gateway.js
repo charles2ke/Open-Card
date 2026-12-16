@@ -10,7 +10,7 @@ const MAX_AMOUNT = 99999999; // in minor units (e.g. cents)
 const TOKEN_TTL_MS = 15 * 60 * 1000;
 const TOKEN_RECORD_RETENTION_MS = 24 * 60 * 60 * 1000; // after expiry
 const CARD_VALIDITY_YEARS = 4;
-const MAX_FAILED_CVC_ATTEMPTS = 5;
+const MAX_FAILED_VERIFICATION_ATTEMPTS = 5; // wrong expiry dates or CVCs per card
 const MAX_AUDIT_ENTRIES = 10000; // in-memory buffer; use onAudit to persist events
 const MAX_FAILED_AUTH_ATTEMPTS = 10; // per source address
 const AUTH_LOCKOUT_MS = 30 * 60 * 1000;
@@ -268,7 +268,7 @@ class Gateway {
       posted: 0,
       holds: new Map(),
       status: 'active',
-      failedCvcAttempts: 0,
+      failedVerificationAttempts: 0,
       createdAt: today.toISOString(),
     };
     this.accounts.set(account.id, account);
@@ -292,7 +292,7 @@ class Gateway {
     const account = this.accounts.get(cardId);
     if (!account) throw new GatewayError(404, 'not_found', 'No such card.');
     account.status = status;
-    if (status === 'active') account.failedCvcAttempts = 0;
+    if (status === 'active') account.failedVerificationAttempts = 0;
     this.audit('card.status_changed', { cardId: account.id, status, reason: 'requested' });
     return this.publicAccount(account);
   }
@@ -438,25 +438,31 @@ class Gateway {
     if (!account) return { approved: false, code: 'card_declined' };
     if (account.status !== 'active') return { approved: false, code: 'card_blocked' };
     if (account.expMonth !== source.expMonth || account.expYear !== source.expYear) {
+      this.recordFailedVerification(account, 'too_many_failed_expiry');
       return { approved: false, code: 'card_declined' };
     }
     const cvcHash = this.vault.hmac(`${fingerprint}:${source.cvc}`);
     if (!crypto.timingSafeEqual(Buffer.from(cvcHash), Buffer.from(account.cvcHash))) {
-      // Block the card after repeated wrong CVCs to stop brute-force guessing.
-      account.failedCvcAttempts += 1;
-      if (account.failedCvcAttempts >= MAX_FAILED_CVC_ATTEMPTS && account.status !== 'blocked') {
-        account.status = 'blocked';
-        this.audit('card.status_changed', { cardId: account.id, status: 'blocked', reason: 'too_many_failed_cvc' });
-      }
+      this.recordFailedVerification(account, 'too_many_failed_cvc');
       return { approved: false, code: 'incorrect_cvc' };
     }
-    account.failedCvcAttempts = 0;
+    account.failedVerificationAttempts = 0;
     if (account.currency !== currency) return { approved: false, code: 'currency_not_supported' };
     if (this.publicAccount(account).available < amount) {
       return { approved: false, code: 'insufficient_funds' };
     }
     account.holds.set(paymentId, amount);
     return { approved: true, accountId: account.id };
+  }
+
+  // Blocks the card after repeated wrong expiry dates or CVCs (counted
+  // together) to stop brute-force guessing of either value.
+  recordFailedVerification(account, reason) {
+    account.failedVerificationAttempts += 1;
+    if (account.failedVerificationAttempts >= MAX_FAILED_VERIFICATION_ATTEMPTS && account.status !== 'blocked') {
+      account.status = 'blocked';
+      this.audit('card.status_changed', { cardId: account.id, status: 'blocked', reason });
+    }
   }
 
   // Settles part (or all) of an authorization hold and releases the rest.

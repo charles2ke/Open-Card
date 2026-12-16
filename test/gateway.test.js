@@ -237,6 +237,36 @@ test('repeated wrong CVCs block an Open-Card card', () => {
   assert.equal(gateway.createPayment(merchant, { amount: 100, currency: 'USD', card: cardDetails }).status, 'captured');
 });
 
+test('wrong expiry dates count toward blocking an Open-Card card', () => {
+  const audit = [];
+  const gateway = new Gateway({ onAudit: (entry) => audit.push(entry) });
+  const merchant = gateway.createMerchant({ name: 'Shop' }).merchant;
+  const issued = gateway.issueCard({ holderName: 'Jane Doe', creditLimit: 10000, currency: 'USD' });
+  const cardDetails = { number: issued.number, expMonth: issued.expMonth, expYear: issued.expYear, cvc: issued.cvc };
+  const wrongExpiry = { ...cardDetails, expYear: issued.expYear + 1 };
+  const wrongCvc = { ...cardDetails, cvc: String((Number(issued.cvc) + 1) % 1000).padStart(3, '0') };
+
+  // A successful authorization resets the counter.
+  for (let i = 0; i < 4; i += 1) {
+    assert.equal(gateway.createPayment(merchant, { amount: 100, currency: 'USD', card: wrongExpiry }).failureCode, 'card_declined');
+  }
+  assert.equal(gateway.createPayment(merchant, { amount: 100, currency: 'USD', card: cardDetails }).status, 'captured');
+
+  // Expiry and CVC failures share one limit.
+  for (let i = 0; i < 2; i += 1) {
+    assert.equal(gateway.createPayment(merchant, { amount: 100, currency: 'USD', card: wrongCvc }).failureCode, 'incorrect_cvc');
+  }
+  for (let i = 0; i < 3; i += 1) {
+    assert.equal(gateway.createPayment(merchant, { amount: 100, currency: 'USD', card: wrongExpiry }).failureCode, 'card_declined');
+  }
+  assert.equal(gateway.getCard(issued.id).status, 'blocked');
+  assert.equal(gateway.createPayment(merchant, { amount: 100, currency: 'USD', card: cardDetails }).failureCode, 'card_blocked');
+  assert.deepEqual(
+    audit.filter((e) => e.type === 'card.status_changed').map(({ status, reason }) => ({ status, reason })),
+    [{ status: 'blocked', reason: 'too_many_failed_expiry' }],
+  );
+});
+
 test('unknown Open-Card numbers are declined', () => {
   const { gateway, merchant } = setup();
   const p = gateway.createPayment(merchant, {
