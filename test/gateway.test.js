@@ -256,6 +256,23 @@ test('idempotency keys return the original payment and reject different paramete
   );
 });
 
+test('audit sink failures do not interrupt payments or idempotent retries', () => {
+  const { gateway, merchant, issued, cardDetails } = setup();
+  gateway.onAudit = () => { throw new Error('audit sink unavailable'); };
+  const params = { amount: 700, currency: 'USD', card: cardDetails };
+  const first = gateway.createPayment(merchant, params, { idempotencyKey: 'order-1' });
+  const retry = gateway.createPayment(merchant, params, { idempotencyKey: 'order-1' });
+
+  assert.equal(first.status, 'captured');
+  assert.deepEqual(retry, first);
+  assert.equal(gateway.listPayments(merchant).length, 1);
+  assert.equal(gateway.getCard(issued.id).balance, 700);
+  assert.equal(gateway.getCard(issued.id).available, 9300);
+  assert.ok(gateway.auditLog.some((entry) => entry.type === 'payment.authorized' && entry.paymentId === first.id));
+  assert.ok(gateway.auditLog.some((entry) => entry.type === 'payment.captured' && entry.paymentId === first.id));
+  assertGatewayError(() => gateway.authenticate('invalid'), 401, 'unauthorized');
+});
+
 test('idempotency canonicalizes objects inside arrays without changing array order', () => {
   const { gateway, merchant, cardDetails } = setup();
   const params = { amount: 100, currency: 'USD', card: cardDetails, metadata: [{ b: 2, a: 1 }, 'x'] };

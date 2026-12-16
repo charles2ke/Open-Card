@@ -102,7 +102,11 @@ class Gateway {
     const entry = { id: newId('evt'), type, at: this.now().toISOString(), ...details };
     this.auditLog.push(entry);
     if (this.auditLog.length > MAX_AUDIT_ENTRIES) this.auditLog.shift();
-    this.onAudit(entry);
+    try {
+      this.onAudit(entry);
+    } catch {
+      // A failing sink must not interrupt an operation after its state has changed.
+    }
     return entry;
   }
 
