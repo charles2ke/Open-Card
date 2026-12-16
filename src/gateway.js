@@ -104,6 +104,7 @@ class Gateway {
     this.tokenExpiryQueue = []; // tokens still holding card data, oldest first
     this.tokenExpiryHead = 0;
     this.tokenPurgeTimer = null;
+    this.tokenPurgeAt = null;
     this.payments = new Map();
     this.idempotency = new Map();
   }
@@ -345,13 +346,21 @@ class Gateway {
     this.tokenExpiryHead = head;
   }
 
-  // Runs purgeExpiredTokens when the oldest token expires, so card data is
-  // erased even if no further requests arrive.
+  // Runs at the next secret expiry or record deletion, even without requests.
   scheduleTokenPurge() {
-    if (this.tokenPurgeTimer || this.tokenExpiryHead === this.tokenExpiryQueue.length) return;
-    const delay = Math.max(0, this.tokenExpiryQueue[this.tokenExpiryHead].expiresAt - this.now().getTime()) + 1;
+    const nextSecret = this.tokenExpiryQueue[this.tokenExpiryHead];
+    const oldestRecord = this.tokens.values().next().value;
+    const nextAt = Math.min(
+      nextSecret ? nextSecret.expiresAt + 1 : Infinity,
+      oldestRecord ? oldestRecord.expiresAt + TOKEN_RECORD_RETENTION_MS + 1 : Infinity,
+    );
+    if (nextAt === Infinity || (this.tokenPurgeTimer && this.tokenPurgeAt <= nextAt)) return;
+    if (this.tokenPurgeTimer) clearTimeout(this.tokenPurgeTimer);
+    this.tokenPurgeAt = nextAt;
+    const delay = Math.max(0, nextAt - this.now().getTime());
     this.tokenPurgeTimer = setTimeout(() => {
       this.tokenPurgeTimer = null;
+      this.tokenPurgeAt = null;
       this.purgeExpiredTokens();
       this.scheduleTokenPurge();
     }, delay);

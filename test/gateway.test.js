@@ -90,14 +90,16 @@ test('expired tokens no longer retain the encrypted card number and CVC', () => 
   assert.ok(gateway.tokens.get(fresh.id).secret);
 });
 
-test('a timer erases the card data of expired tokens without further requests', () => {
+test('a timer erases card data and deletes token records without further requests', () => {
   let now = new Date(Date.UTC(2026, 0, 1));
   const originalSetTimeout = global.setTimeout;
+  const originalClearTimeout = global.clearTimeout;
   let timer;
   global.setTimeout = (callback, delay) => {
     timer = { callback, delay, unref() { this.unrefed = true; } };
     return timer;
   };
+  global.clearTimeout = (oldTimer) => { oldTimer.cancelled = true; };
   try {
     const gateway = new Gateway({ now: () => now });
     const token = gateway.createToken({ number: '4242424242424242', expMonth: 1, expYear: 2030, cvc: '123' });
@@ -115,9 +117,38 @@ test('a timer erases the card data of expired tokens without further requests', 
     timer.callback();
     assert.equal(gateway.tokens.get(later.id).secret, null);
     assert.equal(gateway.tokenExpiryQueue.length, 0);
+    assert.ok(gateway.tokenPurgeTimer);
+    const deletionTimer = timer;
+    const fresh = gateway.createToken({ number: '4242424242424242', expMonth: 1, expYear: 2030, cvc: '123' });
+    assert.equal(deletionTimer.cancelled, true);
+    assert.equal(timer.delay, 15 * 60 * 1000 + 1);
+    now = new Date(Date.parse(fresh.expiresAt) + 1);
+    timer.callback();
+    assert.equal(gateway.tokens.get(fresh.id).secret, null);
+    now = new Date(Date.parse(token.expiresAt) + 24 * 60 * 60 * 1000 - 60000);
+    const earliestTimer = timer;
+    const nearDeletion = gateway.createToken({ number: '4242424242424242', expMonth: 1, expYear: 2030, cvc: '123' });
+    assert.strictEqual(timer, earliestTimer);
+    now = new Date(Date.parse(token.expiresAt) + 24 * 60 * 60 * 1000 + 1);
+    timer.callback();
+    assert.equal(gateway.tokens.has(token.id), false);
+    assert.equal(gateway.tokens.has(later.id), true);
+    now = new Date(Date.parse(later.expiresAt) + 24 * 60 * 60 * 1000 + 1);
+    timer.callback();
+    assert.equal(gateway.tokens.has(later.id), false);
+    now = new Date(Date.parse(nearDeletion.expiresAt) + 1);
+    timer.callback();
+    assert.equal(gateway.tokens.get(nearDeletion.id).secret, null);
+    now = new Date(Date.parse(fresh.expiresAt) + 24 * 60 * 60 * 1000 + 1);
+    timer.callback();
+    assert.equal(gateway.tokens.has(fresh.id), false);
+    now = new Date(Date.parse(nearDeletion.expiresAt) + 24 * 60 * 60 * 1000 + 1);
+    timer.callback();
+    assert.equal(gateway.tokens.size, 0);
     assert.equal(gateway.tokenPurgeTimer, null);
   } finally {
     global.setTimeout = originalSetTimeout;
+    global.clearTimeout = originalClearTimeout;
   }
 });
 
