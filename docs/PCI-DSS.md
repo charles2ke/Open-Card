@@ -25,7 +25,7 @@ This document does three things:
 | 3.4.1 – mask PAN when displayed | API responses, the checkout page and the audit trail show only the brand, the last 4 digits and the expiry date. |
 | 3.5.1 – make PAN unreadable wherever it is stored | Token data is encrypted with AES-256-GCM. Issued card numbers are stored as keyed HMAC-SHA256 fingerprints (`src/vault.js`). |
 | 4.2.1 – use strong cryptography in transit | Every response includes a `Strict-Transport-Security` header. When `TLS_CERT_FILE` and `TLS_KEY_FILE` are set, the server speaks HTTPS and refuses protocol versions older than TLS 1.2. Otherwise TLS must be terminated by a proxy in front of the app. |
-| 6.2.4 – prevent common software attacks | Strict input validation, a JSON body size limit, and header (10 s) and request (30 s) timeouts against slow clients. Responses include `Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`. |
+| 6.2.4 – prevent common software attacks | Strict input validation, a JSON body size limit (bodies whose `Content-Length` exceeds it are rejected before they are read), at most 100 request headers, header (10 s) and request (30 s) timeouts against slow clients, and a per-address limit of 300 API requests a minute (`OPEN_CARD_RATE_LIMIT`). Responses include `Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, `Cross-Origin-Opener-Policy`, `Cross-Origin-Resource-Policy` and `Permissions-Policy`. |
 | 7.2 – limit access to need to know | Merchants can read and change only their own payments. When `OPEN_CARD_ISSUER_KEY` is set, the card administration endpoints (`POST /v1/cards`, `GET /v1/cards/:id`, `POST /v1/cards/:id/block\|unblock`) require the issuer key. |
 | 8.3.1 / 8.6.3 – authenticate users | Merchant API keys are random 192-bit secrets. Each key is shown once and stored only as a keyed hash. The issuer key must be at least 32 characters, is held only as a keyed hash and is compared in constant time. |
 | 8.3.4 – lock out repeated failed authentication | Supplementary control only: after 10 failed authentication attempts (merchant or issuer) within 30 minutes, the client's source address is locked out for 30 minutes and receives `429 too_many_attempts`. The lockout is written to the audit trail (`auth.locked_out`). This does not lock the user ID across addresses. |
@@ -35,6 +35,7 @@ The audit trail records these events:
 
 - merchant creation
 - failed API authentication and lockouts
+- the first rate-limited request from an address in each one-minute window
 - card issuing
 - card blocking and unblocking, including the automatic block after 5 failed
   verifications (wrong CVCs and wrong expiry dates count together)
@@ -67,11 +68,13 @@ before a production deployment could pass an assessment:
   supplementary: it affects everyone sharing an address and does not lock a
   user ID across addresses. Its state is held in memory per process, so it is
   lost on restart and not shared between instances.
-- **Unauthenticated endpoints are not rate limited.**
-  `POST /v1/merchants` and `POST /v1/tokens` need no credentials and have no
-  rate limit, so a client can create merchants and tokens until the process
-  runs out of memory. Rate limiting must be provided by a proxy or WAF in
-  front of the gateway.
+- **Rate limiting is per address and in memory.** Each source address may
+  make 300 API requests a minute by default. `POST /v1/merchants` and
+  `POST /v1/tokens` still need no credentials, so a client that controls many
+  addresses can keep creating merchants and tokens until the process runs out
+  of memory. The limiter tracks at most 10,000 addresses (the oldest window is
+  dropped first), its state is lost on restart and it is not shared between
+  instances. A proxy or WAF in front of the gateway is still required.
 - **Data and logs are kept only in memory (10.3, 10.5.1).** Audit entries are
   held in an in-memory buffer limited to 10,000 entries and printed to stdout.
   The log pipeline must keep them for 12 months and protect them from tampering.
@@ -83,6 +86,10 @@ before a production deployment could pass an assessment:
   numbers to the gateway. The deployment therefore falls under SAQ D or a full
   ROC. Script management for the payment page (6.4.3, 11.6.1) is not
   implemented.
+- **The CLI and MCP server handle full card data.** `open-card tokens create`
+  and the `issue_card` / `create_token` MCP tools pass full card numbers and
+  CVCs through the user's terminal or AI assistant, which then fall in scope.
+  They are meant for the sandbox and test cards only.
 
 ## Steps to certification for an operator
 
