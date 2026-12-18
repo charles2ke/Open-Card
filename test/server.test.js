@@ -265,3 +265,52 @@ test('serves HTTPS with TLS 1.2 or later when a certificate is provided', async 
   assert.deepEqual(JSON.parse(ok.data), { status: 'ok' });
   await assert.rejects(request({ checkServerIdentity: () => undefined, maxVersion: 'TLSv1.1', minVersion: 'TLSv1' }));
 });
+
+test('responses include cross-origin isolation headers and limit header count', async () => {
+  const res = await call('GET', '/health');
+  assert.equal(res.headers.get('cross-origin-opener-policy'), 'same-origin');
+  assert.equal(res.headers.get('cross-origin-resource-policy'), 'same-origin');
+  assert.match(res.headers.get('permissions-policy'), /camera=\(\)/);
+  assert.equal(server.maxHeadersCount, 100);
+});
+
+test('oversized bodies are rejected from Content-Length before they are read', async () => {
+  const http = require('node:http');
+  const { port } = server.address();
+  const status = await new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1', port, method: 'POST', path: '/v1/merchants',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': 10 * 1024 * 1024 },
+    }, (res) => {
+      res.resume();
+      resolve(res.statusCode);
+      req.destroy();
+    });
+    req.on('error', reject);
+    req.write('{');
+  });
+  assert.equal(status, 413);
+});
+
+test('API requests are rate limited per client address', async () => {
+  await withServer({ rateLimit: 3 }, async (url, srv) => {
+    for (let i = 0; i < 3; i += 1) assert.equal((await fetch(url + '/health')).status, 200);
+    for (let i = 0; i < 3; i += 1) assert.equal((await fetch(url + '/v1/balance')).status, 401);
+    const limited = await fetch(url + '/v1/merchants', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Shop' }),
+    });
+    assert.equal(limited.status, 429);
+    assert.equal((await limited.json()).error.code, 'rate_limited');
+    assert.ok(Number(limited.headers.get('retry-after')) >= 1);
+    assert.equal((await fetch(url + '/v1/balance')).status, 429);
+    assert.equal(srv.gateway.merchants.size, 0);
+    const audited = srv.gateway.auditLog.filter((e) => e.type === 'request.rate_limited');
+    assert.equal(audited.length, 1);
+    assert.equal(audited[0].limit, 3);
+  });
+  await withServer({ rateLimit: 0 }, async (url) => {
+    for (let i = 0; i < 5; i += 1) assert.equal((await fetch(url + '/v1/payments')).status, 401);
+  });
+  assert.throws(() => createServer({ rateLimit: -1 }), /rateLimit/);
+  assert.throws(() => createServer({ rateLimit: NaN }), /rateLimit/);
+});

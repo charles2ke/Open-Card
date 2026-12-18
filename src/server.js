@@ -10,6 +10,10 @@ const { Gateway, GatewayError } = require('./gateway');
 const MAX_BODY_BYTES = 64 * 1024;
 const HEADERS_TIMEOUT_MS = 10 * 1000;
 const REQUEST_TIMEOUT_MS = 30 * 1000;
+const MAX_HEADERS_COUNT = 100;
+const DEFAULT_RATE_LIMIT = 300; // API requests per source address per window
+const RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const MAX_TRACKED_RATE_LIMIT_SOURCES = 10000;
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const STATIC_FILES = {
   '/': { file: 'index.html', type: 'text/html; charset=utf-8' },
@@ -24,6 +28,9 @@ const SECURITY_HEADERS = {
   'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
   'Cache-Control': 'no-store',
   'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
 };
 
 function send(res, status, body, type = 'application/json; charset=utf-8') {
@@ -42,6 +49,10 @@ function sendError(res, err) {
 
 function readJson(req) {
   return new Promise((resolve, reject) => {
+    if (Number(req.headers['content-length']) > MAX_BODY_BYTES) {
+      reject(new GatewayError(413, 'payload_too_large', 'Request body is too large.'));
+      return;
+    }
     const type = req.headers['content-type'] || '';
     const chunks = [];
     let size = 0;
@@ -97,6 +108,32 @@ function sourceAddress(req, trustProxy, trustedProxies) {
   return peer;
 }
 
+// Fixed-window request counter per source address. It bounds how fast a
+// single client can create merchants, cards and tokens (each held in memory)
+// or probe the API. At the tracking limit the oldest window is evicted.
+class RateLimiter {
+  constructor({ max, windowMs = RATE_LIMIT_WINDOW_MS, now = Date.now }) {
+    this.max = max;
+    this.windowMs = windowMs;
+    this.now = now;
+    this.windows = new Map();
+  }
+
+  // Counts a request and returns the window, or null if it is allowed.
+  hit(source) {
+    const nowMs = this.now();
+    let window = this.windows.get(source);
+    if (!window || window.resetAt <= nowMs) {
+      this.windows.delete(source);
+      if (this.windows.size >= MAX_TRACKED_RATE_LIMIT_SOURCES) this.windows.delete(this.windows.keys().next().value);
+      window = { count: 0, resetAt: nowMs + this.windowMs };
+      this.windows.set(source, window);
+    }
+    window.count += 1;
+    return window.count > this.max ? window : null;
+  }
+}
+
 // Route table: [method, pattern, handler(ctx)] where ctx contains the
 // gateway, request, params, parsed body and `auth()` / `issuerAuth()` helpers.
 const routes = [
@@ -140,11 +177,19 @@ const routes = [
 ];
 
 // Pass `tls: { key, cert }` to serve HTTPS (TLS 1.2 or later) directly.
-function createServer({ gateway = new Gateway(), tls, trustProxy = false, trustedProxies = [] } = {}) {
+// `rateLimit` is the number of API requests allowed per source address per
+// minute (0 disables the limit).
+function createServer({
+  gateway = new Gateway(), tls, trustProxy = false, trustedProxies = [], rateLimit = DEFAULT_RATE_LIMIT,
+} = {}) {
+  if (!Number.isSafeInteger(rateLimit) || rateLimit < 0) {
+    throw new Error('rateLimit must be a non-negative integer.');
+  }
   if (!Array.isArray(trustedProxies) || trustedProxies.some((address) => typeof address !== 'string' || !net.isIP(address))) {
     throw new Error('trustedProxies must be an array of IP addresses.');
   }
   const proxyAddresses = new Set(trustedProxies.map(normalizeProxyAddress));
+  const limiter = rateLimit ? new RateLimiter({ max: rateLimit }) : null;
   const handle = async (req, res) => {
     try {
       const { pathname } = new URL(req.url, 'http://localhost');
@@ -161,6 +206,19 @@ function createServer({ gateway = new Gateway(), tls, trustProxy = false, truste
         return;
       }
 
+      const source = sourceAddress(req, trustProxy, proxyAddresses);
+      if (limiter && pathname.startsWith('/v1/')) {
+        const limited = limiter.hit(source || 'unknown');
+        if (limited) {
+          // Audit only the first rejected request of each window.
+          if (limited.count === rateLimit + 1) {
+            gateway.runInContext({ source }, () => gateway.audit('request.rate_limited', { limit: rateLimit }));
+          }
+          res.setHeader('Retry-After', String(Math.max(1, Math.ceil((limited.resetAt - Date.now()) / 1000))));
+          throw new GatewayError(429, 'rate_limited', 'Too many requests. Try again later.');
+        }
+      }
+
       let methodMismatch = false;
       for (const [method, pattern, handler] of routes) {
         const match = pattern.exec(pathname);
@@ -172,7 +230,7 @@ function createServer({ gateway = new Gateway(), tls, trustProxy = false, truste
         const body = req.method === 'POST' ? await readJson(req) : {};
         const auth = () => gateway.authenticate(bearer(req));
         const issuerAuth = () => gateway.authenticateIssuer(bearer(req));
-        const [status, result] = gateway.runInContext({ source: sourceAddress(req, trustProxy, proxyAddresses) }, () =>
+        const [status, result] = gateway.runInContext({ source }, () =>
           handler({ gateway, req, body, auth, issuerAuth, params: match.slice(1) }));
         send(res, status, result);
         return;
@@ -189,6 +247,7 @@ function createServer({ gateway = new Gateway(), tls, trustProxy = false, truste
   // Drop clients that send headers or bodies too slowly (slowloris).
   server.headersTimeout = HEADERS_TIMEOUT_MS;
   server.requestTimeout = REQUEST_TIMEOUT_MS;
+  server.maxHeadersCount = MAX_HEADERS_COUNT;
   server.gateway = gateway;
   return server;
 }
@@ -210,7 +269,9 @@ if (require.main === module) {
   const trustProxy = process.env.OPEN_CARD_TRUST_PROXY === '1';
   const trustedProxies = process.env.OPEN_CARD_TRUSTED_PROXIES === undefined
     ? [] : process.env.OPEN_CARD_TRUSTED_PROXIES.split(',').map((address) => address.trim());
-  createServer({ gateway, tls, trustProxy, trustedProxies }).listen(port, host, () => {
+  const rateLimit = process.env.OPEN_CARD_RATE_LIMIT === undefined ? undefined
+    : /^\d{1,9}$/.test(process.env.OPEN_CARD_RATE_LIMIT) ? Number(process.env.OPEN_CARD_RATE_LIMIT) : NaN;
+  createServer({ gateway, tls, trustProxy, trustedProxies, rateLimit }).listen(port, host, () => {
     console.log(`Open-Card gateway (sandbox) listening on ${tls ? 'https' : 'http'}://${host}:${port}`);
     if (!gateway.issuerKeyHash) {
       console.warn('Warning: OPEN_CARD_ISSUER_KEY is not set; card administration endpoints are unauthenticated.');

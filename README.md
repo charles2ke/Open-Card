@@ -38,6 +38,7 @@ Open http://127.0.0.1:3000 for a demo checkout page: click **Create merchant
 | `OPEN_CARD_ISSUER_KEY` | Issuer key (at least 32 characters) required as `Authorization: Bearer <issuer_key>` on the card administration endpoints. If unset (sandbox mode), those endpoints are open and a warning is printed. |
 | `TLS_CERT_FILE` / `TLS_KEY_FILE` | PEM certificate and private key. When both are set, the server speaks HTTPS (TLS 1.2 or later) instead of plain HTTP. |
 | `OPEN_CARD_TRUST_PROXY` | Set to `1` to accept a valid final `X-Forwarded-For` address only from a configured trusted proxy. |
+| `OPEN_CARD_RATE_LIMIT` | API requests (`/v1/…`) allowed per client address per minute (default `300`; `0` disables the limit). |
 | `OPEN_CARD_TRUSTED_PROXIES` | Comma-separated exact proxy IP addresses. Only these socket peers may supply `X-Forwarded-For`; IPv4-mapped IPv6 peers match their IPv4 address. |
 
 Issuer keys must use printable, non-space ASCII characters.
@@ -66,6 +67,11 @@ replace `X-Forwarded-For` with the client address it observed.
   limit, expired or unlocked records are evicted first. If all records are
   actively locked, authentication from untracked addresses is rejected until
   a lock expires.
+- Each client address may make 300 API requests a minute
+  (`OPEN_CARD_RATE_LIMIT`); further requests get `429 rate_limited` with a
+  `Retry-After` header. Request bodies whose `Content-Length` exceeds 64 KB
+  are rejected before they are read, and at most 100 request headers are
+  parsed.
 - Card administration endpoints require the issuer key when
   `OPEN_CARD_ISSUER_KEY` is set.
 - Security-relevant events (failed authentication, card blocks, payment
@@ -76,6 +82,25 @@ replace `X-Forwarded-For` with the client address it observed.
 - Responses include `Strict-Transport-Security`; serve HTTPS directly with
   `TLS_CERT_FILE` / `TLS_KEY_FILE`, or run the gateway behind a TLS
   terminating proxy.
+
+## CLI and MCP server
+
+`bin/open-card.js` is a command-line client for the API, and `src/mcp.js` is a
+[Model Context Protocol](https://modelcontextprotocol.io) server (stdio) that
+exposes the API as tools. Together they plug Open-Card into any shell script
+or MCP-capable CLI (Claude Code, GitHub Copilot CLI, Gemini CLI, Codex, …).
+Both read `OPEN_CARD_URL`, `OPEN_CARD_API_KEY` and `OPEN_CARD_ISSUER_KEY` and
+refuse to send keys over plain HTTP to hosts other than localhost.
+
+```bash
+npm link                       # optional: puts `open-card` on your PATH
+open-card merchants create --name "My Shop"
+OPEN_CARD_API_KEY=sk_test_… open-card payments list
+open-card mcp                  # or: npm run mcp
+```
+
+See [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) for every command and for
+MCP configuration snippets.
 
 ## API
 

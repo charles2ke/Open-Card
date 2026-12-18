@@ -3,8 +3,12 @@
   "version": "0.1.0",
   "description": "Open-Card: an open payment gateway and card network (sandbox).",
   "main": "src/gateway.js",
+  "bin": {
+    "open-card": "bin/open-card.js"
+  },
   "scripts": {
     "start": "node src/server.js",
+    "mcp": "node src/mcp.js",
     "test": "node --test"
   },
   "engines": {
