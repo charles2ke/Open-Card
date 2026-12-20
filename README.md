@@ -29,6 +29,13 @@ npm test
 Open http://127.0.0.1:3000 for a demo checkout page: click **Create merchant
 & issue card**, then **Pay**.
 
+The documentation (this README, [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md)
+and [docs/PCI-DSS.md](docs/PCI-DSS.md)) is published to GitHub Pages at
+https://charles2ke.github.io/Open-Card/ by the
+[Pages workflow](https://github.com/charles2ke/Open-Card/blob/main/.github/workflows/pages.yml)
+on every push to `main`. The demo checkout needs the Node.js server, so it is
+not available on Pages.
+
 ### Screenshots
 
 Sandbox setup: a demo merchant is created and an Open-Card test card is

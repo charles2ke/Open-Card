@@ -1,0 +1,9 @@
+title: Open-Card
+description: An open payment gateway and card network (sandbox).
+exclude:
+  - bin/
+  - src/
+  - test/
+  - public/
+  - package.json
+  - node_modules/
