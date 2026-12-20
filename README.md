@@ -29,6 +29,22 @@ npm test
 Open http://127.0.0.1:3000 for a demo checkout page: click **Create merchant
 & issue card**, then **Pay**.
 
+### Screenshots
+
+Sandbox setup: a demo merchant is created and an Open-Card test card is
+issued and filled into the checkout form.
+
+![Sandbox setup with an issued Open-Card test card](docs/screenshots/setup.png)
+
+Approved payment with the issued Open-Card card (available credit drops from
+1000.00 to 975.00 USD):
+
+![Approved and captured payment](docs/screenshots/approved.png)
+
+Declined payment with the `4000 0000 0000 0002` [test card](#test-cards):
+
+![Declined payment](docs/screenshots/declined.png)
+
 ### Configuration
 
 | Variable | Description |
