@@ -252,6 +252,17 @@ function createServer({
   return server;
 }
 
+function installShutdownHandlers(server, processObject = process) {
+  let shuttingDown = false;
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    server.close();
+  };
+  processObject.once('SIGINT', shutdown);
+  processObject.once('SIGTERM', shutdown);
+}
+
 if (require.main === module) {
   const port = Number(process.env.PORT) || 3000;
   const host = process.env.HOST || '127.0.0.1';
@@ -271,7 +282,9 @@ if (require.main === module) {
     ? [] : process.env.OPEN_CARD_TRUSTED_PROXIES.split(',').map((address) => address.trim());
   const rateLimit = process.env.OPEN_CARD_RATE_LIMIT === undefined ? undefined
     : /^\d{1,9}$/.test(process.env.OPEN_CARD_RATE_LIMIT) ? Number(process.env.OPEN_CARD_RATE_LIMIT) : NaN;
-  createServer({ gateway, tls, trustProxy, trustedProxies, rateLimit }).listen(port, host, () => {
+  const server = createServer({ gateway, tls, trustProxy, trustedProxies, rateLimit });
+  installShutdownHandlers(server);
+  server.listen(port, host, () => {
     console.log(`Open-Card gateway (sandbox) listening on ${tls ? 'https' : 'http'}://${host}:${port}`);
     if (!gateway.issuerKeyHash) {
       console.warn('Warning: OPEN_CARD_ISSUER_KEY is not set; card administration endpoints are unauthenticated.');
@@ -279,4 +292,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { createServer };
+module.exports = { createServer, installShutdownHandlers };

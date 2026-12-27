@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const https = require('node:https');
-const { createServer } = require('../src/server');
+const { createServer, installShutdownHandlers } = require('../src/server');
 const { Gateway } = require('../src/gateway');
 
 let server;
@@ -47,6 +47,19 @@ test('health check and checkout page', async () => {
   assert.equal(page.headers.get('x-content-type-options'), 'nosniff');
   assert.match(page.headers.get('content-security-policy'), /default-src 'self'/);
   assert.match(page.headers.get('strict-transport-security'), /max-age=\d+/);
+});
+
+test('SIGINT and SIGTERM initiate graceful shutdown only once', () => {
+  const handlers = new Map();
+  let closeCount = 0;
+  installShutdownHandlers({ close: () => { closeCount += 1; } }, {
+    once: (signal, handler) => handlers.set(signal, handler),
+  });
+
+  handlers.get('SIGTERM')();
+  handlers.get('SIGINT')();
+
+  assert.equal(closeCount, 1);
 });
 
 test('slow clients are timed out', () => {

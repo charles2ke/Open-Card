@@ -19,7 +19,7 @@ It plays every role in a card payment:
 
 ## Quick start
 
-Requires Node.js 18+ — there are no dependencies to install.
+Requires Node.js 22+ — there are no dependencies to install.
 
 ```bash
 npm start   # http://127.0.0.1:3000 (override with PORT / HOST)
@@ -35,6 +35,12 @@ https://charles2ke.github.io/Open-Card/ by the
 [Pages workflow](https://github.com/charles2ke/Open-Card/blob/main/.github/workflows/pages.yml)
 on every push to `main`. The demo checkout needs the Node.js server, so it is
 not available on Pages.
+
+Contributors: see [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities
+privately as described in [SECURITY.md](SECURITY.md). See the
+[production-readiness assessment](docs/PRODUCTION_READINESS.md) for CI,
+dependency, release, and operational scope. Open-Card remains a sandbox and
+must not be deployed with real card data.
 
 ### Screenshots
 
