@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pay (Open-Card Sandbox)</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header>
+      <h1>Open-Card</h1>
+      <p class="tagline">Hosted checkout &mdash; <strong>sandbox</strong></p>
+    </header>
+
+    <main class="hosted">
+      <section class="panel">
+        <h2 id="merchant">Loading&hellip;</h2>
+        <p id="description" hidden></p>
+        <p id="total" class="total"></p>
+        <form id="pay-form" novalidate hidden>
+          <label>Card number
+            <input id="number" name="number" inputmode="numeric" autocomplete="cc-number" required />
+          </label>
+          <div class="row">
+            <label>Exp. month
+              <input id="exp-month" name="expMonth" inputmode="numeric" autocomplete="cc-exp-month" placeholder="MM" maxlength="2" required />
+            </label>
+            <label>Exp. year
+              <input id="exp-year" name="expYear" inputmode="numeric" autocomplete="cc-exp-year" placeholder="YYYY" maxlength="4" required />
+            </label>
+            <label>CVC
+              <input id="cvc" name="cvc" inputmode="numeric" autocomplete="cc-csc" maxlength="4" required />
+            </label>
+          </div>
+          <button type="submit" id="pay-btn">Pay</button>
+          <a id="cancel" hidden>Cancel</a>
+        </form>
+        <p id="status" class="status" role="status" hidden></p>
+        <p><a id="continue" hidden>Continue</a></p>
+      </section>
+    </main>
+
+    <footer>Sandbox only &mdash; do not enter real card details.</footer>
+    <script src="/pay.js"></script>
+  </body>
+</html>

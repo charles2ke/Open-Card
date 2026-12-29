@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>3-D Secure (Open-Card Sandbox)</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header>
+      <h1>Open-Card</h1>
+      <p class="tagline">Simulated 3-D Secure &mdash; <strong>sandbox</strong></p>
+    </header>
+
+    <main class="hosted">
+      <section class="panel">
+        <h2>Confirm your payment</h2>
+        <p id="summary">Loading&hellip;</p>
+        <p id="total" class="total"></p>
+        <div id="actions" class="row" hidden>
+          <button type="button" id="approve-btn">Complete authentication</button>
+          <button type="button" id="fail-btn" class="secondary">Fail authentication</button>
+        </div>
+        <p id="status" class="status" role="status" hidden></p>
+        <p><a id="continue" hidden>Continue</a></p>
+      </section>
+    </main>
+
+    <footer>Sandbox only &mdash; do not enter real card details.</footer>
+    <script src="/challenge.js"></script>
+  </body>
+</html>

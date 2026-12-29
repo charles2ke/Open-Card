@@ -387,12 +387,12 @@ test('audit sink failures do not interrupt payments or idempotent retries', () =
 
 test('idempotency canonicalizes objects inside arrays without changing array order', () => {
   const { gateway, merchant, cardDetails } = setup();
-  const params = { amount: 100, currency: 'USD', card: cardDetails, metadata: [{ b: 2, a: 1 }, 'x'] };
+  const params = { amount: 100, currency: 'USD', card: cardDetails, tags: [{ b: 2, a: 1 }, 'x'] };
   const first = gateway.createPayment(merchant, params, { idempotencyKey: 'nested' });
-  const reordered = { ...params, metadata: [{ a: 1, b: 2 }, 'x'] };
+  const reordered = { ...params, tags: [{ a: 1, b: 2 }, 'x'] };
   assert.equal(gateway.createPayment(merchant, reordered, { idempotencyKey: 'nested' }).id, first.id);
   assertGatewayError(
-    () => gateway.createPayment(merchant, { ...reordered, metadata: ['x', { a: 1, b: 2 }] }, { idempotencyKey: 'nested' }),
+    () => gateway.createPayment(merchant, { ...reordered, tags: ['x', { a: 1, b: 2 }] }, { idempotencyKey: 'nested' }),
     409,
     'idempotency_conflict',
   );

@@ -17,6 +17,21 @@ const id = (description) => ({ type: 'string', description, pattern: '^\\w{1,100
 const amount = (description) => ({ type: 'integer', minimum: 1, description });
 const object = (properties = {}, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 
+const text = (description, maxLength = 255) => ({ type: 'string', maxLength, ...(description ? { description } : {}) });
+const choice = (...values) => ({ type: 'string', enum: values });
+const metadata = { type: 'object', description: 'String values by key, such as { "orderId": "42" }.' };
+const paging = {
+  limit: { type: 'integer', minimum: 1, maximum: 100 },
+  startingAfter: id('Return items after this id.'),
+  order: choice('asc', 'desc'),
+};
+const subscriptionId = id('Subscription id (sub_…).');
+const disputeId = id('Dispute id (dp_…).');
+const customerId = id('Customer id (cus_…).');
+const paymentMethodId = id('Saved payment method id (pm_…).');
+
+class InvalidArguments extends Error {}
+
 // [name, description, inputSchema, annotations, run(client, args, session)]
 const TOOLS = [
   ['health', 'Check that the Open-Card gateway is reachable.', object(), { readOnlyHint: true },
@@ -39,6 +54,8 @@ const TOOLS = [
       holderName: { type: 'string', maxLength: 100 },
       creditLimit: amount('Credit limit in minor units (default 100000).'),
       currency: { type: 'string', description: 'USD, EUR, GBP, KES, NGN or ZAR (default USD).' },
+      country: { type: 'string', pattern: '^[A-Z]{2}$', description: 'Two-letter country code.' },
+      internationalPayments: { type: 'boolean', description: 'Accept other currencies with conversion (default false).' },
     }, ['holderName']),
     {},
     (client, args) => client.issueCard(args),
@@ -65,20 +82,40 @@ const TOOLS = [
   ],
   [
     'create_payment',
-    'Charge a card token (merchant). Returns the payment; declined payments have status "declined".',
+    'Charge a card token or a saved payment method (merchant). Returns the payment; declined payments have status "declined" and payments that need 3-D Secure have status "requires_action" (see authenticate_payment).',
     object({
       amount: amount('Amount in minor units (e.g. 2500 = 25.00).'),
       currency: { type: 'string' },
       token: id('Token id (tok_…) from create_token.'),
+      paymentMethod: paymentMethodId,
+      offSession: { type: 'boolean', description: 'The customer is not present (saved payment methods only).' },
+      metadata,
       capture: { type: 'boolean', description: 'Capture immediately (default true).' },
       description: { type: 'string', maxLength: 255 },
       idempotencyKey: { type: 'string', minLength: 1, maxLength: 255 },
-    }, ['amount', 'currency', 'token']),
+    }, ['amount', 'currency']),
     {},
-    (client, { idempotencyKey, ...params }) => client.createPayment(params, { idempotencyKey }),
+    (client, { idempotencyKey, ...params }) => {
+      if (Boolean(params.token) === Boolean(params.paymentMethod)) {
+        throw new InvalidArguments('Provide either token or paymentMethod.');
+      }
+      return client.createPayment(params, { idempotencyKey });
+    },
   ],
-  ['list_payments', "List the merchant's payments.", object(), { readOnlyHint: true },
-    (client) => client.listPayments()],
+  [
+    'list_payments',
+    "List the merchant's payments, optionally filtered.",
+    object({ ...paging, status: text(), currency: text(), customer: customerId, subscription: subscriptionId, metadata }),
+    { readOnlyHint: true },
+    (client, args) => client.listPayments(args),
+  ],
+  [
+    'authenticate_payment',
+    'Complete the simulated 3-D Secure challenge of a payment with status "requires_action" (merchant).',
+    object({ paymentId: id('Payment id (pay_…).'), outcome: choice('succeeded', 'failed') }, ['paymentId', 'outcome']),
+    {},
+    (client, { paymentId, ...params }) => client.authenticatePayment(paymentId, params),
+  ],
   ['get_payment', 'Retrieve a payment (merchant).', object({ paymentId: id('Payment id (pay_…).') }, ['paymentId']),
     { readOnlyHint: true }, (client, { paymentId }) => client.getPayment(paymentId)],
   [
@@ -102,8 +139,106 @@ const TOOLS = [
     { destructiveHint: true },
     (client, { paymentId, ...params }) => client.refundPayment(paymentId, params),
   ],
-  ['get_balance', 'Captured, refunded and net totals per currency (merchant).', object(), { readOnlyHint: true },
-    (client) => client.getBalance()],
+  ['get_balance', 'Captured, refunded and net totals, and pending, available and disputed funds, per currency (merchant).',
+    object(), { readOnlyHint: true }, (client) => client.getBalance()],
+  ['list_balance_transactions', 'List ledger entries: charges, fees, refunds, disputes and payouts (merchant).',
+    object({ ...paging, type: text(), currency: text(), payment: id('Payment id (pay_…).') }), { readOnlyHint: true },
+    (client, args) => client.listTransactions(args)],
+  ['create_payout', 'Pay out available funds in one currency (merchant).',
+    object({ currency: text(), amount: amount('Amount in minor units (default: everything available).') }, ['currency']), {},
+    (client, args) => client.createPayout(args)],
+  ['get_fx_rates', 'Exchange rates between the supported currencies, with their source.', object(), { readOnlyHint: true },
+    (client) => client.getFxRates()],
+  ['create_customer', 'Create a customer (merchant).',
+    object({ name: text(undefined, 100), email: text(), metadata }), {},
+    (client, args) => client.createCustomer(args)],
+  ['list_customers', 'List customers (merchant).', object({ ...paging, email: text(), metadata }), { readOnlyHint: true },
+    (client, args) => client.listCustomers(args)],
+  ['attach_payment_method', 'Save the card behind a token for later payments by a customer (merchant).',
+    object({ customerId, token: id('Token id (tok_…) from create_token.') }, ['customerId', 'token']), {},
+    (client, { customerId: customer, ...params }) => client.attachPaymentMethod(customer, params)],
+  ['list_payment_methods', 'List the saved payment methods of a customer (merchant).',
+    object({ customerId, ...paging }, ['customerId']), { readOnlyHint: true },
+    (client, { customerId: customer, ...query }) => client.listPaymentMethods(customer, query)],
+  ['detach_payment_method', 'Remove a saved payment method (merchant).', object({ paymentMethodId }, ['paymentMethodId']),
+    { destructiveHint: true }, (client, args) => client.detachPaymentMethod(args.paymentMethodId)],
+  [
+    'create_subscription',
+    'Start recurring billing with a saved payment method (merchant). The first period is charged now or when the trial ends.',
+    object({
+      customer: customerId,
+      paymentMethod: paymentMethodId,
+      amount: amount('Price per period in minor units.'),
+      currency: text(),
+      interval: choice('day', 'week', 'month', 'year'),
+      intervalCount: { type: 'integer', minimum: 1, maximum: 365 },
+      trialDays: { type: 'integer', minimum: 0, maximum: 730 },
+      description: text(),
+      metadata,
+    }, ['customer', 'paymentMethod', 'amount', 'currency', 'interval']),
+    {},
+    (client, args) => client.createSubscription(args),
+  ],
+  ['list_subscriptions', 'List subscriptions (merchant).',
+    object({ ...paging, status: text(), customer: customerId, metadata }), { readOnlyHint: true },
+    (client, args) => client.listSubscriptions(args)],
+  ['get_subscription', 'Retrieve a subscription (merchant).', object({ subscriptionId }, ['subscriptionId']),
+    { readOnlyHint: true }, (client, args) => client.getSubscription(args.subscriptionId)],
+  [
+    'update_subscription',
+    'Change the price (prorated by default) or payment method of a subscription (merchant).',
+    object({
+      subscriptionId, amount: amount('New price per period in minor units.'), paymentMethod: paymentMethodId, prorate: { type: 'boolean' },
+    }, ['subscriptionId']),
+    {},
+    (client, { subscriptionId: subscription, ...params }) => client.updateSubscription(subscription, params),
+  ],
+  ['pause_subscription', 'Pause billing of a subscription (merchant).', object({ subscriptionId }, ['subscriptionId']), {},
+    (client, args) => client.pauseSubscription(args.subscriptionId)],
+  ['resume_subscription', 'Resume billing of a paused subscription (merchant).', object({ subscriptionId }, ['subscriptionId']), {},
+    (client, args) => client.resumeSubscription(args.subscriptionId)],
+  ['cancel_subscription', 'Cancel a subscription now or at the end of the period (merchant).',
+    object({ subscriptionId, atPeriodEnd: { type: 'boolean' } }, ['subscriptionId']), { destructiveHint: true },
+    (client, { subscriptionId: subscription, ...params }) => client.cancelSubscription(subscription, params)],
+  ['list_invoices', 'List subscription invoices with their payment attempts (merchant).',
+    object({ ...paging, status: text(), subscription: subscriptionId, customer: customerId }), { readOnlyHint: true },
+    (client, args) => client.listInvoices(args)],
+  [
+    'open_dispute',
+    'Dispute a captured payment for the cardholder (issuer).',
+    object({
+      paymentId: id('Payment id (pay_…).'),
+      amount: amount('Disputed amount in minor units (default: everything not refunded).'),
+      reason: choice('fraudulent', 'product_not_received', 'product_unacceptable', 'duplicate', 'credit_not_processed', 'general'),
+    }, ['paymentId']),
+    {},
+    (client, args) => client.createDispute(args),
+  ],
+  ['resolve_dispute', 'Decide a dispute: "won" returns the money to the merchant (issuer).',
+    object({ disputeId, outcome: choice('won', 'lost') }, ['disputeId', 'outcome']), {},
+    (client, { disputeId: dispute, ...params }) => client.resolveDispute(dispute, params)],
+  ['list_disputes', 'List disputes (merchant).', object({ ...paging, status: text(), payment: id('Payment id (pay_…).') }),
+    { readOnlyHint: true }, (client, args) => client.listDisputes(args)],
+  ['get_dispute', 'Retrieve a dispute (merchant).', object({ disputeId }, ['disputeId']), { readOnlyHint: true },
+    (client, args) => client.getDispute(args.disputeId)],
+  ['submit_dispute_evidence', 'Submit evidence against a dispute, once (merchant).',
+    object({ disputeId, text: text('The evidence.', 10000) }, ['disputeId', 'text']), {},
+    (client, { disputeId: dispute, ...params }) => client.submitEvidence(dispute, params)],
+  ['accept_dispute', 'Accept a dispute as lost (merchant).', object({ disputeId }, ['disputeId']), { destructiveHint: true },
+    (client, args) => client.acceptDispute(args.disputeId)],
+  [
+    'create_checkout_session',
+    'Create a hosted checkout page for one payment and return its URL (merchant).',
+    object({
+      amount: amount('Amount in minor units.'), currency: text(), description: text(), metadata,
+      successUrl: text(undefined, 2048), cancelUrl: text(undefined, 2048),
+    }, ['amount', 'currency']),
+    {},
+    (client, args) => client.createCheckoutSession(args),
+  ],
+  ['list_webhook_deliveries', 'Inspect webhook deliveries, their attempts and the responses (merchant).',
+    object({ ...paging, status: text(), endpoint: id('Webhook endpoint id (we_…).'), event: id('Event id (evt_…).') }),
+    { readOnlyHint: true }, (client, args) => client.listWebhookDeliveries(args)],
 ];
 
 const TOOL_INDEX = new Map(TOOLS.map((tool) => [tool[0], tool]));
@@ -119,10 +254,12 @@ function validateArguments(schema, args) {
   for (const [name, value] of Object.entries(args)) {
     const spec = schema.properties[name];
     if (!spec) return `Unknown argument: ${name}.`;
-    if (spec.type === 'integer' ? !Number.isInteger(value) : typeof value !== spec.type) {
+    if (spec.type === 'integer' ? !Number.isInteger(value)
+      : typeof value !== spec.type || value === null || Array.isArray(value)) {
       return `${name} must be of type ${spec.type}.`;
     }
-    if (spec.pattern && !new RegExp(spec.pattern).test(value)) return `${name} is not a valid identifier.`;
+    if (spec.enum && !spec.enum.includes(value)) return `${name} must be one of ${spec.enum.join(', ')}.`;
+    if (spec.pattern && !new RegExp(spec.pattern).test(value)) return `${name} is not valid.`;
     if (spec.maxLength !== undefined && value.length > spec.maxLength) return `${name} is too long.`;
     if (spec.minLength !== undefined && value.length < spec.minLength) return `${name} is too short.`;
     if (spec.minimum !== undefined && value < spec.minimum) return `${name} must be at least ${spec.minimum}.`;
@@ -151,6 +288,9 @@ function createMcpServer({ client = clientFromEnv() } = {}) {
     try {
       return toolResult(await run(session.client, { ...params.arguments }, session));
     } catch (err) {
+      if (err instanceof InvalidArguments) {
+        return toolResult({ error: { code: 'invalid_arguments', message: err.message } }, true);
+      }
       if (err instanceof OpenCardApiError) {
         return toolResult({ error: { code: err.code, status: err.status, message: err.message } }, true);
       }
