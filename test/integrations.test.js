@@ -202,3 +202,104 @@ test('MCP server speaks newline-delimited JSON-RPC on stdio', async () => {
   assert.equal(lines[1].error.code, -32700);
   assert.deepEqual(lines[2].map((r) => r.id), [2, 3]);
 });
+
+test('CLI manages subscriptions, disputes, keys and lists', async () => {
+  const { apiKey } = (await cli(['merchants', 'create', '--name', 'Billing Shop'])).json;
+  const env = { OPEN_CARD_API_KEY: apiKey, OPEN_CARD_ISSUER_KEY: ISSUER_KEY };
+  const run = async (...argv) => {
+    const result = await cli(argv, { env });
+    assert.equal(result.code, 0, `${argv.join(' ')}: ${result.stderr}`);
+    return result.json;
+  };
+  const tokenize = async (number) => (await cli(['tokens', 'create'], {
+    env, stdin: JSON.stringify({ number, expMonth: 12, expYear: 2040, cvc: '123' }),
+  })).json.id;
+  const customer = await run('customers', 'create', '--name', 'Jane', '--metadata', 'crm=7');
+  assert.deepEqual(customer.metadata, { crm: '7' });
+  const method = await run('payment-methods', 'attach', customer.id, '--token', await tokenize('4242424242424242'));
+  assert.equal((await run('payment-methods', 'list', customer.id)).data.length, 1);
+
+  const sub = await run('subscriptions', 'create', '--customer', customer.id, '--payment-method', method.id,
+    '--amount', '900', '--currency', 'USD', '--interval', 'month');
+  assert.equal(sub.status, 'active');
+  assert.equal((await run('subscriptions', 'update', sub.id, '--amount', '1000', '--no-prorate')).amount, 1000);
+  assert.equal((await run('subscriptions', 'pause', sub.id)).status, 'paused');
+  assert.equal((await run('subscriptions', 'resume', sub.id)).status, 'active');
+  assert.equal((await run('subscriptions', 'cancel', sub.id, '--at-period-end')).cancelAtPeriodEnd, true);
+  assert.equal((await run('subscriptions', 'cancel', sub.id)).status, 'canceled');
+  assert.equal((await run('subscriptions', 'list', '--status', 'canceled')).data.length, 1);
+  assert.equal((await run('invoices', 'list', '--subscription', sub.id)).data[0].status, 'paid');
+
+  const payment = await run('payments', 'create', '--amount', '700', '--currency', 'USD', '--payment-method', method.id,
+    '--off-session', '--metadata', 'orderId=a=b');
+  assert.equal((await run('payments', 'list', '--metadata', 'orderId=a=b', '--limit', '1')).data[0].id, payment.id);
+  const dispute = await run('disputes', 'open', '--payment', payment.id, '--reason', 'duplicate');
+  assert.equal((await run('disputes', 'evidence', dispute.id, '--text', 'Two orders.')).status, 'under_review');
+  assert.equal((await run('disputes', 'resolve', dispute.id, '--outcome', 'won')).status, 'won');
+  const secured = await run('payments', 'create', '--amount', '100', '--currency', 'USD', '--token', await tokenize('4000000000003220'));
+  assert.equal((await run('payments', 'authenticate', secured.id, '--outcome', 'succeeded')).status, 'captured');
+
+  const session = await run('checkout', 'create', '--amount', '100', '--currency', 'EUR');
+  assert.equal((await run('checkout', 'get', session.id)).status, 'open');
+  const link = await run('links', 'create', '--amount', '100', '--currency', 'EUR');
+  assert.equal((await run('links', 'deactivate', link.id)).active, false);
+  const hook = await run('webhooks', 'create', '--url', 'https://hooks.example.com/', '--event', 'payment.captured');
+  assert.match(hook.secret, /^whsec_/);
+  assert.equal((await run('webhooks', 'delete', hook.id)).deleted, true);
+  const rule = await run('risk-rules', 'create', '--data', '{"action":"block","conditions":{"countries":["FR"]}}');
+  assert.equal((await run('risk-rules', 'delete', rule.id)).deleted, true);
+  const key = await run('keys', 'create', '--scope', 'balance:read');
+  const rotated = await run('keys', 'rotate', key.id, '--grace-seconds', '60');
+  assert.equal((await run('keys', 'revoke', rotated.id)).active, false);
+  assert.equal((await run('payouts', 'schedule', '--interval', 'weekly')).interval, 'weekly');
+  for (const command of ['transactions', 'payouts', 'customers', 'disputes', 'checkout', 'links', 'webhooks', 'events', 'keys', 'risk-rules']) {
+    assert.equal((await run(command, 'list', '--limit', '1')).object, 'list', command);
+  }
+  await run('webhooks', 'deliveries');
+  assert.equal((await run('fx')).base, 'USD');
+  assert.match((await cli(['report', '--currency', 'USD'], { env })).stdout, /^id,type,.*\r\ntxn_/);
+  await run('payment-methods', 'detach', method.id);
+  assert.equal((await cli(['payments', 'list', '--metadata', 'x'], { env })).code, 2);
+});
+
+test('MCP tools manage subscriptions, disputes and 3-D Secure', async () => {
+  const mcp = createMcpServer({ client: new OpenCardClient({ baseUrl, issuerKey: ISSUER_KEY }) });
+  const run = async (name, args) => {
+    const { isError, data } = await callTool(mcp, name, args);
+    assert.equal(isError, false, `${name}: ${JSON.stringify(data)}`);
+    return data;
+  };
+  const tokenize = async (number) => (await run('create_token', { number, expMonth: 12, expYear: 2040, cvc: '123' })).id;
+  await run('create_merchant', { name: 'MCP Billing' });
+  const customer = await run('create_customer', { email: 'jane@example.com', metadata: { crm: '7' } });
+  const method = await run('attach_payment_method', { customerId: customer.id, token: await tokenize('4242424242424242') });
+  assert.equal((await run('list_payment_methods', { customerId: customer.id })).data[0].id, method.id);
+  const sub = await run('create_subscription', {
+    customer: customer.id, paymentMethod: method.id, amount: 900, currency: 'USD', interval: 'week',
+  });
+  const subscriptionId = sub.id;
+  assert.equal((await run('update_subscription', { subscriptionId, amount: 1000, prorate: false })).amount, 1000);
+  assert.equal((await run('pause_subscription', { subscriptionId })).status, 'paused');
+  assert.equal((await run('resume_subscription', { subscriptionId })).status, 'active');
+  assert.equal((await run('cancel_subscription', { subscriptionId })).status, 'canceled');
+  assert.equal((await run('get_subscription', { subscriptionId })).status, 'canceled');
+  assert.equal((await run('list_subscriptions', { status: 'canceled', limit: 1 })).data.length, 1);
+  const [invoice] = (await run('list_invoices', { subscription: subscriptionId })).data;
+  const dispute = await run('open_dispute', { paymentId: invoice.attempts[0].paymentId });
+  await run('submit_dispute_evidence', { disputeId: dispute.id, text: 'Delivered.' });
+  assert.equal((await run('resolve_dispute', { disputeId: dispute.id, outcome: 'lost' })).status, 'lost');
+  assert.equal((await run('get_dispute', { disputeId: dispute.id })).status, 'lost');
+  assert.equal((await run('list_disputes', {})).data.length, 1);
+
+  const pending = await run('create_payment', { amount: 100, currency: 'USD', token: await tokenize('4000000000003220') });
+  assert.equal(pending.status, 'requires_action');
+  assert.equal((await run('authenticate_payment', { paymentId: pending.id, outcome: 'succeeded' })).status, 'captured');
+  assert.equal((await run('create_checkout_session', { amount: 100, currency: 'USD' })).status, 'open');
+  for (const name of ['list_balance_transactions', 'list_customers', 'list_webhook_deliveries', 'get_fx_rates']) await run(name, {});
+  await run('detach_payment_method', { paymentMethodId: method.id });
+  for (const args of [
+    { amount: 1, currency: 'USD', token: 'tok_1', metadata: [] },
+    { amount: 1, currency: 'USD', token: 'tok_1', paymentMethod: 'pm_1' },
+  ]) assert.equal((await callTool(mcp, 'create_payment', args)).data.error.code, 'invalid_arguments');
+  assert.equal((await callTool(mcp, 'resolve_dispute', { disputeId: dispute.id, outcome: 'x' })).data.error.code, 'invalid_arguments');
+});

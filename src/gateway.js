@@ -844,10 +844,14 @@ class Gateway {
     this.emit(payment.merchantId, type, this.publicPayment(payment));
   }
 
+  declineMessage(failureCode) {
+    return DECLINE_MESSAGES[failureCode] || DECLINE_MESSAGES.card_declined;
+  }
+
   declinePayment(payment, failureCode) {
     payment.status = 'declined';
     payment.failureCode = failureCode;
-    payment.failureMessage = DECLINE_MESSAGES[failureCode] || DECLINE_MESSAGES.card_declined;
+    payment.failureMessage = this.declineMessage(failureCode);
     this.clearExpiry(payment);
     this.paymentEvent('payment.declined', payment, { amount: payment.amount, currency: payment.currency, failureCode });
   }
