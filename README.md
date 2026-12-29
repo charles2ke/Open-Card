@@ -20,6 +20,8 @@ It plays every role in a card payment:
 ## Quick start
 
 Requires Node.js 22+ — there are no dependencies to install.
+Running `npm test` also requires the OpenSSL command-line tool to generate
+the HTTPS test certificate; certificate-generation failures fail the test.
 
 ```bash
 npm start   # http://127.0.0.1:3000 (override with PORT / HOST)
@@ -154,6 +156,15 @@ Issuer endpoints require `Authorization: Bearer <issuer_key>` when
 | `POST /v1/payments/:id/void` | merchant | Cancel an authorization and release the hold. |
 | `POST /v1/payments/:id/refunds` | merchant | Refund all or part of a captured payment: `{ amount?, reason? }`. |
 | `GET /v1/balance` | merchant | Captured, refunded and net totals per currency. |
+
+`Idempotency-Key` applies only to payment creation, per merchant and within
+the same gateway instance. Its records are held in memory: they are lost on
+restart and are not shared across processes.
+
+Refunds do not support idempotency keys. Retrying a partial refund can create
+another refund if enough captured funds remain. After a lost response, retrieve
+the payment and reconcile its refunds before deciding whether to submit another
+refund; do not blindly retry it.
 
 Payment statuses: `authorized`, `captured`, `partially_refunded`, `refunded`,
 `voided`, `declined`. Decline codes: `card_declined`, `insufficient_funds`,
