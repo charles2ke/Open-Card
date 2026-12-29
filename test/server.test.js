@@ -56,6 +56,7 @@ test('SIGINT and SIGTERM initiate graceful shutdown only once', (t) => {
   let closeCount = 0;
   let forceCloseCount = 0;
   installShutdownHandlers({
+    on: () => {},
     close: (callback) => { closeCount += 1; callback(); },
     closeAllConnections: () => { forceCloseCount += 1; },
   }, {
@@ -295,6 +296,10 @@ test('serves HTTPS with TLS 1.2 or later when a certificate is provided', async 
   ], { stdio: ['ignore', 'ignore', 'pipe'] });
   const cert = fs.readFileSync(certFile);
   const srv = createServer({ tls: { key: fs.readFileSync(keyFile), cert } });
+  const handlers = new Map();
+  installShutdownHandlers(srv, {
+    once: (signal, handler) => handlers.set(signal, handler),
+  });
   await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => srv.close(resolve)));
   assert.ok(srv instanceof https.Server);
@@ -309,6 +314,23 @@ test('serves HTTPS with TLS 1.2 or later when a certificate is provided', async 
   assert.equal(ok.status, 200);
   assert.deepEqual(JSON.parse(ok.data), { status: 'ok' });
   await assert.rejects(request({ checkServerIdentity: () => undefined, maxVersion: 'TLSv1.1', minVersion: 'TLSv1' }));
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const accepted = new Promise((resolve) => srv.once('connection', resolve));
+  const socket = net.connect(srv.address().port, '127.0.0.1');
+  t.after(() => socket.destroy());
+  const socketClosed = new Promise((resolve, reject) => {
+    socket.once('close', resolve);
+    socket.once('error', reject);
+  });
+  await accepted;
+  const serverClosed = new Promise((resolve) => srv.once('close', resolve));
+  handlers.get('SIGTERM')();
+  t.mock.timers.tick(29999);
+  assert.equal(socket.destroyed, false);
+  t.mock.timers.tick(1);
+  await Promise.all([socketClosed, serverClosed]);
+  assert.equal(socket.destroyed, true);
 });
 
 test('responses include cross-origin isolation headers and limit header count', async () => {

@@ -255,10 +255,18 @@ function createServer({
 
 function installShutdownHandlers(server, processObject = process) {
   let shuttingDown = false;
+  const sockets = new Set();
+  server.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+  });
   const shutdown = () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    const deadline = setTimeout(() => server.closeAllConnections(), SHUTDOWN_TIMEOUT_MS);
+    const deadline = setTimeout(() => {
+      server.closeAllConnections();
+      for (const socket of sockets) socket.destroy();
+    }, SHUTDOWN_TIMEOUT_MS);
     deadline.unref();
     server.close(() => clearTimeout(deadline));
   };
