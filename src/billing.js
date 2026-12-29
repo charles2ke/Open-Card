@@ -190,7 +190,9 @@ module.exports = {
         : this.subscriptionPaymentMethod(merchant, subscription.customerId, paymentMethod);
       const applyProration = optionalBoolean(prorate, 'prorate', true);
       const cancelLater = optionalBoolean(cancelAtPeriodEnd, 'cancelAtPeriodEnd', subscription.cancelAtPeriodEnd);
-      if (applyProration && subscription.status === 'active') {
+      const paidPeriod = subscription.status === 'active'
+        || (subscription.status === 'paused' && subscription.periodsBilled > 0 && !subscription.openInvoiceId);
+      if (applyProration && paidPeriod) {
         const start = Date.parse(subscription.currentPeriodStart);
         const end = Date.parse(subscription.currentPeriodEnd);
         const remaining = Math.max(0, end - this.now().getTime()) / (end - start);

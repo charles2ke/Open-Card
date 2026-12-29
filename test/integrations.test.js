@@ -303,3 +303,16 @@ test('MCP tools manage subscriptions, disputes and 3-D Secure', async () => {
   ]) assert.equal((await callTool(mcp, 'create_payment', args)).data.error.code, 'invalid_arguments');
   assert.equal((await callTool(mcp, 'resolve_dispute', { disputeId: dispute.id, outcome: 'x' })).data.error.code, 'invalid_arguments');
 });
+
+test('CLI keeps --data fields whose flags are not given', async () => {
+  const { apiKey } = (await cli(['merchants', 'create', '--data', '{"name":"Data Shop"}'])).json;
+  const env = { OPEN_CARD_API_KEY: apiKey };
+  const token = (await cli(['tokens', 'create'], { env, stdin: '{"number":"4242424242424242","expMonth":12,"expYear":2040,"cvc":"123"}' })).json.id;
+  const payment = (await cli(['payments', 'create', '--amount', '1000', '--data',
+    JSON.stringify({ amount: 5, currency: 'USD', token, capture: false })], { env })).json;
+  assert.deepEqual([payment.amount, payment.status], [1000, 'authorized']);
+  const captured = (await cli(['payments', 'capture', payment.id, '--data', '{"amount":600}'], { env })).json;
+  assert.equal(captured.amountCaptured, 600);
+  const refunded = (await cli(['payments', 'refund', payment.id, '--data', '{"amount":100}'], { env })).json;
+  assert.equal(refunded.amountRefunded, 100);
+});

@@ -147,14 +147,17 @@ const offerCommand = (method) => [
 const COMMANDS = {
   health: [{}, 0, (client) => client.health()],
   'merchants create': [{ ...DATA, name: { type: 'string' } }, 0,
-    (client, v, ids, body) => client.createMerchant(clean({ ...body, name: v.name }))],
+    (client, v, ids, body) => client.createMerchant({ ...body, ...clean({ name: v.name }) })],
   'cards issue': [
     { ...DATA, 'holder-name': { type: 'string' }, 'credit-limit': { type: 'string' }, currency: { type: 'string' },
       country: text, international: flag }, 0,
-    (client, v, ids, body) => client.issueCard(clean({
-      ...body, holderName: v['holder-name'], creditLimit: int(v['credit-limit'], '--credit-limit'), currency: v.currency,
-      country: v.country, internationalPayments: v.international,
-    })),
+    (client, v, ids, body) => client.issueCard({
+      ...body,
+      ...clean({
+        holderName: v['holder-name'], creditLimit: int(v['credit-limit'], '--credit-limit'), currency: v.currency,
+        country: v.country, internationalPayments: v.international,
+      }),
+    }),
   ],
   'cards get': [{}, 1, (client, v, [cardId]) => client.getCard(cardId)],
   'cards block': [{}, 1, (client, v, [cardId]) => client.blockCard(cardId)],
@@ -176,17 +179,19 @@ const COMMANDS = {
       'idempotency-key': { type: 'string' },
     },
     0,
-    (client, v, ids, body) => client.createPayment(clean({
+    (client, v, ids, body) => client.createPayment({
       ...body,
-      amount: int(v.amount, '--amount'),
-      currency: v.currency,
-      token: v.token,
-      paymentMethod: v['payment-method'],
-      offSession: v['off-session'],
-      metadata: pairs(v.metadata),
-      capture: v['no-capture'] ? false : undefined,
-      description: v.description,
-    }), { idempotencyKey: v['idempotency-key'] }),
+      ...clean({
+        amount: int(v.amount, '--amount'),
+        currency: v.currency,
+        token: v.token,
+        paymentMethod: v['payment-method'],
+        offSession: v['off-session'],
+        metadata: pairs(v.metadata),
+        capture: v['no-capture'] ? false : undefined,
+        description: v.description,
+      }),
+    }, { idempotencyKey: v['idempotency-key'] }),
   ],
   'payments list': listCommand('listPayments', ['status', 'currency', 'customer', 'subscription', 'metadata']),
   'payments authenticate': [{ outcome: text }, 1,
@@ -194,11 +199,11 @@ const COMMANDS = {
   'payments get': [{}, 1, (client, v, [paymentId]) => client.getPayment(paymentId)],
   'payments void': [{}, 1, (client, v, [paymentId]) => client.voidPayment(paymentId)],
   'payments capture': [{ ...DATA, amount: { type: 'string' } }, 1,
-    (client, v, [paymentId], body) => client.capturePayment(paymentId, clean({ ...body, amount: int(v.amount, '--amount') }))],
+    (client, v, [paymentId], body) => client.capturePayment(paymentId, { ...body, ...clean({ amount: int(v.amount, '--amount') }) })],
   'payments refund': [{ ...DATA, amount: { type: 'string' }, reason: { type: 'string' } }, 1,
-    (client, v, [paymentId], body) => client.refundPayment(paymentId, clean({
-      ...body, amount: int(v.amount, '--amount'), reason: v.reason,
-    }))],
+    (client, v, [paymentId], body) => client.refundPayment(paymentId, {
+      ...body, ...clean({ amount: int(v.amount, '--amount'), reason: v.reason }),
+    })],
   balance: [{}, 0, (client) => client.getBalance()],
   'transactions list': listCommand('listTransactions', ['type', 'currency', 'payment']),
   report: [{ from: text, to: text, currency: text }, 0,

@@ -92,12 +92,21 @@ function sendWebhook({ url, headers, body, allowPrivate, timeoutMs = DELIVERY_TI
       agent: false,
       ...(allowPrivate ? {} : { lookup: publicLookup }),
     });
-    const timer = setTimeout(() => req.destroy(new Error('The webhook endpoint timed out.')), timeoutMs);
+    const timer = setTimeout(() => {
+      settle(reject, new Error('The webhook endpoint timed out.'));
+      req.destroy();
+    }, timeoutMs);
     const settle = (fn, value) => {
       clearTimeout(timer);
       fn(value);
     };
     req.on('error', (err) => settle(reject, err));
+    // Without a listener, a 101 response would close the request silently.
+    req.on('upgrade', (res, socket) => {
+      settle(reject, new Error('The webhook endpoint tried to switch protocols.'));
+      socket.destroy();
+    });
+    req.on('close', () => settle(reject, new Error('The webhook endpoint closed the connection.')));
     req.on('response', (res) => {
       const chunks = [];
       let size = 0;
@@ -132,16 +141,29 @@ function verifyWebhookSignature(payload, header, secret, { toleranceSeconds = 30
   return crypto.timingSafeEqual(Buffer.from(signature(payload, secret, match[1])), Buffer.from(match[2]));
 }
 
+function isCardNumber(digits) {
+  return card.luhnValid(digits) && card.detectBrand(digits) !== 'unknown';
+}
+
+// Masks a run of digits that is or contains a card number. If other digits
+// (such as an expiry date or CVC) are attached, the whole run is masked.
+function maskDigitRun(run) {
+  const digits = run.replace(/\D/g, '');
+  for (let start = 0; start + 12 <= digits.length; start += 1) {
+    for (let length = 12; length <= 19 && start + length <= digits.length; length += 1) {
+      if (length < digits.length && isCardNumber(digits.substr(start, length))) return run.replace(/\d/g, '*');
+    }
+  }
+  return isCardNumber(digits) ? card.maskNumber(digits) : run;
+}
+
 // Masks card-like numbers that a merchant put in free text such as a
 // description or metadata, so events never carry a full card number.
 function redactCardNumbers(value) {
-  if (typeof value === 'string') {
-    return value.replace(/(?<![\w])\d(?:[ -]?\d){12,18}(?![\w])/g, (digits) =>
-      card.luhnValid(digits) && card.detectBrand(digits) !== 'unknown' ? card.maskNumber(digits) : digits);
-  }
+  if (typeof value === 'string') return value.replace(/(?<!\w)\d(?:[\s-]{0,3}\d){11,}(?!\w)/g, maskDigitRun);
   if (Array.isArray(value)) return value.map(redactCardNumbers);
   if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactCardNumbers(item)]));
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [redactCardNumbers(key), redactCardNumbers(item)]));
   }
   return value;
 }

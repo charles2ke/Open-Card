@@ -651,3 +651,41 @@ test('hosted checkout sessions are paid once; links can be paid repeatedly', (t)
   assertGatewayError(() => gateway.createCheckoutSession(merchant, { ...offer, successUrl: 'javascript:alert(1)' }), 400, 'invalid_request');
   assertGatewayError(() => gateway.getHostedCheckout('cs_missing'), 404, 'not_found');
 });
+
+test('a webhook endpoint that switches protocols does not block deliveries', async (t) => {
+  const receiver = http.createServer();
+  receiver.on('upgrade', (req, socket) => socket.destroy());
+  receiver.on('request', (req, res) => {
+    res.socket.end('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n');
+  });
+  await new Promise((resolve) => receiver.listen(0, '127.0.0.1', resolve));
+  t.after(() => receiver.close());
+  const url = `http://127.0.0.1:${receiver.address().port}/`;
+  await assert.rejects(sendWebhook({ url, headers: {}, body: '{}', allowPrivate: true, timeoutMs: 2000 }), /switch protocols/);
+});
+
+test('card numbers in free text are masked in events, whatever follows them', (t) => {
+  const { gateway, merchant } = setup(t);
+  const stored = (description, metadata) => {
+    gateway.createPayment(merchant, { amount: 100, currency: 'USD', card: testCard(GOOD), description, metadata });
+    return JSON.stringify([...gateway.events.values()].at(-1)).replace(/[\s-]/g, '');
+  };
+  for (const text of [GOOD, `card ${GOOD} 12/30`, '4242 4242 4242 4242 123', `7 ${GOOD}`, '4242-4242-4242-4242-12-2030']) {
+    assert.doesNotMatch(stored(text), /4242424242424242/, text);
+  }
+  assert.doesNotMatch(stored('4242 4242 4242 4242 987'), /987"/);
+  assert.doesNotMatch(stored('x', { [GOOD]: 'y' }), /4242424242424242/);
+  assert.match(stored('Order 1234567890123456'), /Order1234567890123456/);
+});
+
+test('a price change while paused is prorated over the paid period', (t) => {
+  const { gateway, merchant } = setup(t);
+  const customer = gateway.createCustomer(merchant, {});
+  const method = gateway.attachPaymentMethod(merchant, customer.id, { token: gateway.createToken(testCard(GOOD)).id });
+  const { id } = gateway.createSubscription(merchant, {
+    customer: customer.id, paymentMethod: method.id, amount: 1000, currency: 'USD', interval: 'month',
+  });
+  gateway.pauseSubscription(merchant, id);
+  gateway.updateSubscription(merchant, id, { amount: 5000 });
+  assert.equal(gateway.resumeSubscription(merchant, id).prorationBalance, 4000);
+});

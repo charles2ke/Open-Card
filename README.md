@@ -330,8 +330,9 @@ function verify(rawBody, header, secret) {
 Any `2xx` response counts as delivered. Otherwise the delivery is retried after
 10, 40, 160, 640 and 2560 seconds, then marked as failed. Deliveries can arrive
 more than once or out of order, so ignore event ids you have already handled.
-Events never contain full card numbers or CVCs; card-like numbers in free text
-are masked.
+Events never contain the card numbers or CVCs sent to the gateway. Card-like
+numbers in descriptions and metadata are masked too, but a CVC written there on
+its own cannot be recognised.
 
 ### Subscriptions and dunning
 
