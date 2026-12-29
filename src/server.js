@@ -270,8 +270,8 @@ function installShutdownHandlers(server, processObject = process) {
     deadline.unref();
     server.close(() => clearTimeout(deadline));
   };
-  processObject.once('SIGINT', shutdown);
-  processObject.once('SIGTERM', shutdown);
+  processObject.on('SIGINT', shutdown);
+  processObject.on('SIGTERM', shutdown);
 }
 
 if (require.main === module) {
