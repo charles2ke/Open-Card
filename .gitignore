@@ -3,3 +3,6 @@ coverage/
 *.log
 .env
 _site/
+*.db
+*.db-shm
+*.db-wal
