@@ -21,7 +21,7 @@ deployment.
 | Setup, architecture, deployment docs | Implemented for sandbox | README covers setup, API, configuration, and the sandbox security model; `docs/PCI-DSS.md` documents controls and deployment gaps. No production deployment procedure is provided because the application is not production-ready. |
 | CONTRIBUTING, LICENSE, SECURITY | Implemented | Contributor and vulnerability-reporting guidance are provided; the existing license is AGPL-3.0-only. |
 | Release process and reproducible builds | Partially implemented | `CHANGELOG.md` and `CONTRIBUTING.md` describe semantic versions, Git tags, and changelog updates; `npm ci` reproduces the dependency tree. Automated release publishing and build artifacts are N/A because there is no build step or production release channel. |
-| Timeouts, retries, graceful shutdown, load sanity | Partially implemented | HTTP request timeouts and graceful shutdown on SIGINT/SIGTERM are in place. Payment idempotency supports safe client retries, but automatic retries are intentionally not used. A production load test is N/A for this in-memory sandbox and must be designed for the target deployment. |
+| Timeouts, retries, graceful shutdown, load sanity | Partially implemented | HTTP request timeouts and graceful shutdown on SIGINT/SIGTERM are in place; remaining HTTP connections are closed after a 30-second drain period. Payment idempotency supports safe client retries, but automatic retries are intentionally not used. A production load test is N/A for this in-memory sandbox and must be designed for the target deployment. |
 
 Do not treat this table as a production approval. Open-Card loses all business
 state on restart and has no durable datastore, key-management service, or

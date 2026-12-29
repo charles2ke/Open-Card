@@ -10,6 +10,7 @@ const { Gateway, GatewayError } = require('./gateway');
 const MAX_BODY_BYTES = 64 * 1024;
 const HEADERS_TIMEOUT_MS = 10 * 1000;
 const REQUEST_TIMEOUT_MS = 30 * 1000;
+const SHUTDOWN_TIMEOUT_MS = 30 * 1000;
 const MAX_HEADERS_COUNT = 100;
 const DEFAULT_RATE_LIMIT = 300; // API requests per source address per window
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
@@ -257,7 +258,9 @@ function installShutdownHandlers(server, processObject = process) {
   const shutdown = () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    server.close();
+    const deadline = setTimeout(() => server.closeAllConnections(), SHUTDOWN_TIMEOUT_MS);
+    deadline.unref();
+    server.close(() => clearTimeout(deadline));
   };
   processObject.once('SIGINT', shutdown);
   processObject.once('SIGTERM', shutdown);

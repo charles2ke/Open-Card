@@ -6,6 +6,7 @@ development, tests, issues, or pull requests.
 ## Development
 
 - Use a supported Node.js release (22 or 24).
+- Install OpenSSL to run the HTTPS test.
 - Run `npm ci` to install exactly the dependency tree in `package-lock.json`.
 - Run `npm test` before opening a pull request.
 - The project has no compile/build or lint step; CI runs the test suite and a

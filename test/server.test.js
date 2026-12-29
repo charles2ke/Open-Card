@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const https = require('node:https');
+const net = require('node:net');
 const { createServer, installShutdownHandlers } = require('../src/server');
 const { Gateway } = require('../src/gateway');
 
@@ -49,10 +50,15 @@ test('health check and checkout page', async () => {
   assert.match(page.headers.get('strict-transport-security'), /max-age=\d+/);
 });
 
-test('SIGINT and SIGTERM initiate graceful shutdown only once', () => {
+test('SIGINT and SIGTERM initiate graceful shutdown only once', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const handlers = new Map();
   let closeCount = 0;
-  installShutdownHandlers({ close: () => { closeCount += 1; } }, {
+  let forceCloseCount = 0;
+  installShutdownHandlers({
+    close: (callback) => { closeCount += 1; callback(); },
+    closeAllConnections: () => { forceCloseCount += 1; },
+  }, {
     once: (signal, handler) => handlers.set(signal, handler),
   });
 
@@ -60,6 +66,37 @@ test('SIGINT and SIGTERM initiate graceful shutdown only once', () => {
   handlers.get('SIGINT')();
 
   assert.equal(closeCount, 1);
+  t.mock.timers.tick(30000);
+  assert.equal(forceCloseCount, 0);
+});
+
+test('shutdown closes stalled requests after the drain deadline', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const srv = createServer();
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const handlers = new Map();
+  installShutdownHandlers(srv, {
+    once: (signal, handler) => handlers.set(signal, handler),
+  });
+  const requestReceived = new Promise((resolve) => srv.once('request', resolve));
+  const socket = net.connect(srv.address().port, '127.0.0.1');
+  t.after(() => {
+    socket.destroy();
+    srv.closeAllConnections();
+    srv.close();
+  });
+  const socketClosed = new Promise((resolve, reject) => {
+    socket.once('close', resolve);
+    socket.once('error', reject);
+  });
+  socket.write('POST /v1/merchants HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{');
+  await requestReceived;
+  handlers.get('SIGTERM')();
+  t.mock.timers.tick(29999);
+  assert.equal(socket.destroyed, false);
+  t.mock.timers.tick(1);
+  await socketClosed;
+  assert.equal(socket.destroyed, true);
 });
 
 test('slow clients are timed out', () => {
@@ -252,15 +289,10 @@ test('serves HTTPS with TLS 1.2 or later when a certificate is provided', async 
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const keyFile = path.join(dir, 'key.pem');
   const certFile = path.join(dir, 'cert.pem');
-  try {
-    execFileSync('openssl', [
-      'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', keyFile, '-out', certFile,
-      '-days', '1', '-subj', '/CN=localhost',
-    ], { stdio: 'ignore' });
-  } catch {
-    t.skip('openssl is not available');
-    return;
-  }
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', keyFile, '-out', certFile,
+    '-days', '1', '-subj', '/CN=localhost',
+  ], { stdio: ['ignore', 'ignore', 'pipe'] });
   const cert = fs.readFileSync(certFile);
   const srv = createServer({ tls: { key: fs.readFileSync(keyFile), cert } });
   await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
