@@ -346,8 +346,9 @@ the invoice is `uncollectible` and the subscription is canceled.
 
 Pausing stops both billing and retries; resuming retries an open invoice at
 once. A price change is prorated on the next invoice unless `prorate` is
-`false`. Pausing and price changes first bill what is already due; if that
-takes more than one run, the request returns `409` and can be repeated.
+`false`. Pausing and changes to price or period-end cancellation first process
+what is already due; if that takes more than one run, the request returns `409`
+and can be repeated.
 
 ### Settlement, fees and payouts
 

@@ -16,6 +16,7 @@ class FxRates {
         throw new Error('fxRates must map supported currencies to positive numbers (units per 1 USD).');
       }
     }
+    if (this.rates.USD !== 1) throw new Error('fxRates USD base rate must be 1.');
   }
 
   rate(from, to) {

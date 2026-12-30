@@ -535,6 +535,8 @@ test('cards that allow it are charged in other currencies with conversion', (t) 
   assert.equal(gateway.createPayment(merchant, { amount: 45001, currency: 'EUR', card }).failureCode, 'insufficient_funds');
   assert.equal(new Gateway({ fxRates: { EUR: 0.5 } }).getFxRates().source, 'operator-configured');
   assert.throws(() => new Gateway({ fxRates: { EUR: 0 } }), /fxRates/);
+  assert.throws(() => new Gateway({ fxRates: { USD: 2 } }), /fxRates.*USD/);
+  assert.equal(new Gateway({ fxRates: { USD: 1, EUR: 0.5 } }).getFxRates().rates.USD, 1);
 });
 
 // ---- Risk rules --------------------------------------------------------

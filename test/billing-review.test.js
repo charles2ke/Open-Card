@@ -212,3 +212,55 @@ for (const change of ['price change', 'pause']) {
     assert.ok(invoices().every((i) => i.amount === 1000 && i.status === 'paid'));
   });
 }
+
+test('enabling period-end cancellation processes an overdue renewal first', (t) => {
+  const { gateway, merchant, sub, advance, invoices } = dailySubscription(t);
+  advance(1);
+  const updated = gateway.updateSubscription(merchant, sub.id, { cancelAtPeriodEnd: true });
+  assert.equal(updated.status, 'active');
+  assert.equal(updated.cancelAtPeriodEnd, true);
+  assert.equal(invoices().length, 2);
+  assert.ok(invoices().every((invoice) => invoice.status === 'paid' && invoice.amount === 1000));
+  assert.equal(updated.currentPeriodEnd, '2030-01-03T12:00:00.000Z');
+});
+
+for (const paused of [false, true]) {
+  test(`a due cancellation cannot be revoked while ${paused ? 'paused' : 'active'}`, (t) => {
+    const { gateway, merchant, sub, advance, invoices } = dailySubscription(t);
+    if (paused) gateway.pauseSubscription(merchant, sub.id);
+    gateway.updateSubscription(merchant, sub.id, { cancelAtPeriodEnd: true });
+    advance(1);
+    assert.throws(() => gateway.updateSubscription(merchant, sub.id, { cancelAtPeriodEnd: false }),
+      { code: 'invalid_state' });
+    const canceled = gateway.getSubscription(merchant, sub.id);
+    assert.equal(canceled.status, 'canceled');
+    assert.equal(canceled.cancelAtPeriodEnd, true);
+    assert.equal(invoices().length, 1);
+  });
+}
+
+test('a cancellation setting can be changed before the period ends', (t) => {
+  const { gateway, merchant, sub, advance, invoices } = dailySubscription(t);
+  gateway.updateSubscription(merchant, sub.id, { cancelAtPeriodEnd: true });
+  advance(0.5);
+  const updated = gateway.updateSubscription(merchant, sub.id, { cancelAtPeriodEnd: false });
+  assert.equal(updated.status, 'active');
+  assert.equal(updated.cancelAtPeriodEnd, false);
+  assert.equal(invoices().length, 1);
+});
+
+test('a cancellation setting waits when an unpaid invoice blocks an overdue renewal', (t) => {
+  const clock = { now: new Date('2030-01-01T12:00:00.000Z') };
+  const gateway = new Gateway({ now: () => new Date(clock.now) });
+  t.after(() => gateway.close());
+  const { merchant: { id } } = gateway.createMerchant({ name: 'Shop' });
+  const merchant = gateway.merchants.get(id);
+  const sub = createSubscription(gateway, merchant, '4000000000009995');
+  clock.now = new Date(sub.currentPeriodEnd);
+  assert.throws(() => gateway.updateSubscription(merchant, sub.id, { cancelAtPeriodEnd: true }),
+    { code: 'invalid_state' });
+  const current = gateway.getSubscription(merchant, sub.id);
+  assert.equal(current.status, 'past_due');
+  assert.equal(current.cancelAtPeriodEnd, false);
+  assert.equal(gateway.invoices.get(sub.openInvoiceId).status, 'open');
+});

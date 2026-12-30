@@ -196,8 +196,14 @@ module.exports = {
         subscription.paymentMethodId = method.id;
         this.save('subscriptions', subscription);
       }
-      // Bill what is already due at the old price first.
-      if (newAmount !== subscription.amount) this.catchUpBilling(merchant, subscription, statuses);
+      // Process what is already due under the existing price and cancellation setting.
+      if (newAmount !== subscription.amount || cancelLater !== subscription.cancelAtPeriodEnd) {
+        this.catchUpBilling(merchant, subscription, statuses);
+      }
+      if (cancelLater !== subscription.cancelAtPeriodEnd && subscription.status !== 'paused'
+        && subscription.openInvoiceId && subscription.currentPeriodEnd <= this.now().toISOString()) {
+        throw new GatewayError(409, 'invalid_state', 'Overdue billing is still being processed. Try again.');
+      }
       const paidPeriod = subscription.status === 'active'
         || (subscription.status === 'paused' && subscription.periodsBilled > 0 && !subscription.openInvoiceId);
       if (applyProration && paidPeriod) {
