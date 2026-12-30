@@ -128,6 +128,12 @@ module.exports = {
       if (session ? session.status !== 'open' : !link.active) {
         throw new GatewayError(409, 'invalid_state', 'This checkout can no longer be paid.');
       }
+      if (session && session.attempts >= MAX_SESSION_ATTEMPTS) {
+        session.status = 'expired';
+        this.save('checkoutSessions', session);
+        throw new GatewayError(409, 'invalid_state', 'This checkout can no longer be paid.');
+      }
+      this.expireAuthorizations();
       const merchant = this.merchants.get(offer.merchantId);
       const source = this.resolveSource({ card: details });
       if (session) {

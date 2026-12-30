@@ -398,6 +398,20 @@ test('idempotency canonicalizes objects inside arrays without changing array ord
   );
 });
 
+test('idempotency compares metadata named cvc without retaining the card CVC', () => {
+  const { gateway, merchant, cardDetails } = setup();
+  const params = { amount: 100, currency: 'USD', card: cardDetails, metadata: { cvc: 'order-a' } };
+  const payment = gateway.createPayment(merchant, params, { idempotencyKey: 'metadata-cvc' });
+  assert.equal(gateway.createPayment(merchant, {
+    ...params, card: { ...cardDetails, cvc: '999' },
+  }, { idempotencyKey: 'metadata-cvc' }).id, payment.id);
+  assertGatewayError(
+    () => gateway.createPayment(merchant, { ...params, metadata: { cvc: 'order-b' } }, { idempotencyKey: 'metadata-cvc' }),
+    409,
+    'idempotency_conflict',
+  );
+});
+
 test('input validation', () => {
   const { gateway, merchant, cardDetails } = setup();
   assertGatewayError(() => gateway.createPayment(merchant, { amount: 0, currency: 'USD', card: cardDetails }), 400, 'invalid_amount');

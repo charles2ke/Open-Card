@@ -262,6 +262,11 @@ module.exports = {
     billSubscription(subscription) {
       for (let i = 0; i < MAX_INVOICES_PER_RUN; i += 1) {
         const nowIso = this.now().toISOString();
+        if (!['trialing', 'active', 'past_due', 'paused'].includes(subscription.status)) return;
+        if (subscription.cancelAtPeriodEnd && subscription.currentPeriodEnd <= nowIso) {
+          this.endSubscription(subscription, 'requested', 'void');
+          return;
+        }
         if (!['trialing', 'active', 'past_due'].includes(subscription.status)) return;
         if (subscription.openInvoiceId) {
           const invoice = this.invoices.get(subscription.openInvoiceId);
@@ -269,10 +274,6 @@ module.exports = {
           this.attemptInvoice(subscription, invoice);
         } else {
           if (subscription.currentPeriodEnd > nowIso) return;
-          if (subscription.cancelAtPeriodEnd) {
-            this.endSubscription(subscription, 'requested', 'void');
-            return;
-          }
           this.startPeriod(subscription, nowIso);
         }
       }

@@ -1,0 +1,88 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { Gateway } = require('../src/gateway');
+
+function createSubscription(gateway, merchant, number) {
+  const customer = gateway.createCustomer(merchant, {});
+  const token = gateway.createToken({
+    number, expMonth: 12, expYear: 2033, cvc: '123',
+  });
+  const method = gateway.attachPaymentMethod(merchant, customer.id, { token: token.id });
+  return gateway.createSubscription(merchant, {
+    customer: customer.id,
+    paymentMethod: method.id,
+    amount: 1000,
+    currency: 'USD',
+    interval: 'month',
+  });
+}
+
+test('period-end cancellation cancels paused and past-due subscriptions', async (t) => {
+  const clock = { now: new Date('2030-01-31T12:00:00.000Z') };
+  const gateway = new Gateway({ now: () => new Date(clock.now) });
+  t.after(() => gateway.close());
+
+  const { merchant: { id } } = gateway.createMerchant({ name: 'Shop' });
+  const merchant = gateway.merchants.get(id);
+  const paused = createSubscription(gateway, merchant, '4242424242424242');
+  gateway.pauseSubscription(merchant, paused.id);
+  gateway.updateSubscription(merchant, paused.id, { cancelAtPeriodEnd: true });
+
+  const pastDue = createSubscription(gateway, merchant, '4000000000009995');
+  assert.equal(pastDue.status, 'past_due');
+  gateway.updateSubscription(merchant, pastDue.id, { cancelAtPeriodEnd: true });
+  const invoice = gateway.invoices.get(pastDue.openInvoiceId);
+  assert.equal(invoice.attempts.length, 1);
+
+  clock.now = new Date(paused.currentPeriodEnd);
+  await gateway.runDueJobs();
+
+  for (const id of [paused.id, pastDue.id]) {
+    const subscription = gateway.getSubscription(merchant, id);
+    assert.equal(subscription.status, 'canceled');
+    assert.equal(subscription.cancellationReason, 'requested');
+  }
+  assert.equal(invoice.status, 'void');
+  assert.equal(invoice.nextAttemptAt, null);
+  assert.equal(invoice.attempts.length, 1);
+
+  const canceled = [paused.id, pastDue.id].map((id) => gateway.getSubscription(merchant, id));
+  const canceledEvents = () => [...gateway.events.values()].filter((event) => event.type === 'subscription.canceled').length;
+  assert.equal(canceledEvents(), 2);
+  clock.now = new Date(clock.now.getTime() + 1000);
+  await gateway.runDueJobs();
+  await gateway.runDueJobs();
+  assert.deepEqual([paused.id, pastDue.id].map((id) => gateway.getSubscription(merchant, id)), canceled);
+  assert.equal(canceledEvents(), 2);
+});
+
+test('period-end cancellation does not overwrite an earlier payment failure cancellation', async (t) => {
+  const clock = { now: new Date('2030-01-31T12:00:00.000Z') };
+  const gateway = new Gateway({ now: () => new Date(clock.now) });
+  t.after(() => gateway.close());
+
+  const { merchant: { id } } = gateway.createMerchant({ name: 'Shop' });
+  const merchant = gateway.merchants.get(id);
+  const sub = createSubscription(gateway, merchant, '4000000000009995');
+  gateway.cancelSubscription(merchant, sub.id, { atPeriodEnd: true });
+
+  for (const days of [1, 3, 5]) {
+    clock.now = new Date(clock.now.getTime() + days * 24 * 60 * 60 * 1000);
+    await gateway.runDueJobs();
+  }
+  const canceled = gateway.getSubscription(merchant, sub.id);
+  assert.equal(canceled.status, 'canceled');
+  assert.equal(canceled.cancellationReason, 'payment_failed');
+  assert.equal(canceled.cancelAtPeriodEnd, true);
+  const canceledEvents = () => [...gateway.events.values()].filter((event) => event.type === 'subscription.canceled').length;
+  assert.equal(canceledEvents(), 1);
+
+  clock.now = new Date(sub.currentPeriodEnd);
+  await gateway.runDueJobs();
+  clock.now = new Date(clock.now.getTime() + 1000);
+  await gateway.runDueJobs();
+  assert.deepEqual(gateway.getSubscription(merchant, sub.id), canceled);
+  assert.equal(canceledEvents(), 1);
+});

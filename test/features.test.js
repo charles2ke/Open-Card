@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const crypto = require('node:crypto');
+const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
@@ -116,9 +117,27 @@ test('SQLite persistence keeps state across restarts without storing card data',
   const { secret } = first.createWebhookEndpoint(merchant, { url: 'https://hooks.example.com/' });
   first.flush();
   assert.throws(() => new SqliteStore(file), /in use by another process/);
+  const lockProbe = spawnSync(process.execPath, ['-e', `
+    const { SqliteStore } = require(process.argv[1]);
+    try {
+      const store = new SqliteStore(process.argv[2]);
+      store.close();
+      process.exitCode = 1;
+    } catch (err) {
+      if (!/in use by another process/.test(err.message)) {
+        console.error(err);
+        process.exitCode = 2;
+      }
+    }
+  `, require.resolve('../src/store'), file], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(lockProbe.status, 0, lockProbe.stderr || lockProbe.stdout);
   const before = snapshot(first);
   first.close();
 
+  fs.chmodSync(file, 0o644);
+  const permissionsStore = new SqliteStore(file);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  permissionsStore.close();
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   const raw = Buffer.concat(fs.readdirSync(dir).map((name) => fs.readFileSync(path.join(dir, name)))).toString('latin1');
   assert.ok(raw.includes(merchantId));
@@ -346,6 +365,37 @@ test('3-D Secure payments wait for the challenge', (t) => {
   const ignored = start();
   clock.ms += 15 * 60 * 1000;
   assert.equal(gateway.getPayment(merchant, ignored.id).failureCode, 'authentication_expired');
+});
+
+test('3-D Secure authorization rechecks card expiry at the month boundary', (t) => {
+  const { gateway, merchant, clock } = setup(t);
+  clock.ms = Date.parse('2030-01-31T23:59:00Z');
+  const params = { amount: 100, currency: 'USD', card: { ...testCard('4000000000003220'), expMonth: 1, expYear: 2030 } };
+  const pending = gateway.createPayment(merchant, params);
+  assert.equal(pending.status, 'requires_action');
+  clock.ms = Date.parse('2030-02-01T00:00:00Z');
+  const result = gateway.authenticatePayment(merchant, pending.id, { outcome: 'succeeded' });
+  assert.deepEqual([result.status, result.failureCode, result.amountCaptured], ['declined', 'expired_card', 0]);
+  assert.equal(gateway.getBalance(merchant).balances.length, 0);
+});
+
+test('webhooks wait for a successful storage flush before delivery', async (t) => {
+  let sent = 0;
+  const { gateway, merchant } = setup(t, {
+    webhookSender: async () => { sent += 1; return { status: 204, body: '' }; },
+  });
+  gateway.createWebhookEndpoint(merchant, { url: 'https://hooks.example.com/', events: ['payment.captured'] });
+  gateway.flush();
+  const write = gateway.store.write.bind(gateway.store);
+  gateway.store.write = () => { throw new Error('storage unavailable'); };
+  pay(gateway, merchant);
+  await gateway.runDueJobs();
+  assert.equal(sent, 0);
+  assert.ok(gateway.dirty.size > 0);
+  gateway.store.write = write;
+  await gateway.runDueJobs();
+  assert.equal(sent, 1);
+  assert.equal(gateway.listWebhookDeliveries(merchant).data[0].status, 'succeeded');
 });
 
 test('the test cards decline with their documented codes', (t) => {

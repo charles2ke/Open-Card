@@ -154,16 +154,56 @@ function maskDigitRun(run) {
       if (length < digits.length && isCardNumber(digits.substr(start, length))) return run.replace(/\d/g, '*');
     }
   }
-  return isCardNumber(digits) ? card.maskNumber(digits) : run;
+  if (!isCardNumber(digits)) return run;
+  const masked = card.maskNumber(digits);
+  let index = 0;
+  return run.replace(/\d/g, () => masked[index++] || '*');
+}
+
+function isIdentifierField(key) {
+  return typeof key === 'string' && (key === 'id' || key.endsWith('Id') || key.endsWith('_id'));
+}
+
+function isGeneratedIdentifier(value) {
+  return typeof value === 'string'
+    && /^(?:[A-Za-z][A-Za-z0-9]*_[0-9a-f]{24})$/.test(value);
+}
+
+function redactDigitRuns(value) {
+  let output = '';
+  let index = 0;
+  while (index < value.length) {
+    if (!/[0-9]/.test(value[index])) {
+      output += value[index++];
+      continue;
+    }
+    const start = index;
+    while (index < value.length
+      && (/[0-9]/.test(value[index]) || /\s/.test(value[index])
+        || value[index] === '.' || value[index] === '_' || value[index] === '-' || value[index] === '/')) {
+      index += 1;
+    }
+    let end = index;
+    while (end > start && (/[\s._/-]/.test(value[end - 1]))) end -= 1;
+    output += maskDigitRun(value.slice(start, end));
+    output += value.slice(end, index);
+  }
+  return output;
 }
 
 // Masks card-like numbers that a merchant put in free text such as a
 // description or metadata, so events never carry a full card number.
-function redactCardNumbers(value) {
-  if (typeof value === 'string') return value.replace(/(?<!\w)\d(?:[\s-]{0,3}\d){11,}(?!\w)/g, maskDigitRun);
-  if (Array.isArray(value)) return value.map(redactCardNumbers);
+function redactCardNumbers(value, fieldName = null, preserveIdentifiers = false) {
+  if (typeof value === 'string') {
+    if (preserveIdentifiers && isIdentifierField(fieldName) && isGeneratedIdentifier(value)) return value;
+    return redactDigitRuns(value);
+  }
+  if (Array.isArray(value)) return value.map((item) => redactCardNumbers(item, fieldName, preserveIdentifiers));
   if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [redactCardNumbers(key), redactCardNumbers(item)]));
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [
+      redactDigitRuns(key),
+      redactCardNumbers(item, key, key === 'metadata' ? false : preserveIdentifiers),
+    ]));
   }
   return value;
 }
@@ -183,7 +223,7 @@ module.exports = {
         merchantId,
         type,
         createdAt: this.now().toISOString(),
-        data: { object: redactCardNumbers(object) },
+        data: { object: redactCardNumbers(object, null, true) },
       };
       this.save('events', event);
       for (const endpoint of this.webhookEndpoints.values()) {

@@ -95,9 +95,15 @@ class OpenCardClient {
     } catch {
       throw new OpenCardApiError(res.status, 'invalid_response', 'Open-Card returned a response that is not JSON.');
     }
-    if (!res.ok && res.status !== 402) {
-      const error = (data && data.error) || {};
-      throw new OpenCardApiError(res.status, error.code || 'http_error', error.message || `HTTP ${res.status}`);
+    if (!res.ok) {
+      if (res.status === 402 && data && data.error) {
+        throw new OpenCardApiError(res.status, data.error.code || 'http_error',
+          data.error.message || `HTTP ${res.status}`);
+      }
+      if (res.status !== 402) {
+        const error = (data && data.error) || {};
+        throw new OpenCardApiError(res.status, error.code || 'http_error', error.message || `HTTP ${res.status}`);
+      }
     }
     return data;
   }

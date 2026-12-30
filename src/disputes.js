@@ -70,6 +70,9 @@ module.exports = {
 
     requireRespondable(merchant, disputeId) {
       const dispute = this.owned(this.disputes, merchant, disputeId, 'dispute');
+      if (dispute.status === 'needs_response' && Date.parse(dispute.evidenceDueAt) <= this.now().getTime()) {
+        this.closeDispute(dispute, 'lost');
+      }
       if (dispute.status !== 'needs_response') {
         throw new GatewayError(409, 'invalid_state', `Cannot respond to a dispute with status "${dispute.status}".`);
       }

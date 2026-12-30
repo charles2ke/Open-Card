@@ -23,8 +23,16 @@ class SqliteStore {
     } catch {
       throw new Error('SQLite persistence requires Node.js 22.13 or later.');
     }
-    // Create the file first so that only the owner can read it.
-    if (file !== ':memory:') fs.closeSync(fs.openSync(file, 'a', 0o600));
+    // Create the file first so that only the owner can read it. Opening and
+    // closing an existing SQLite file can release this process's advisory locks.
+    if (file !== ':memory:') {
+      try {
+        fs.closeSync(fs.openSync(file, 'wx', 0o600));
+      } catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+        if (fs.statSync(file).isFile()) fs.chmodSync(file, 0o600);
+      }
+    }
     this.db = new DatabaseSync(file);
     try {
       this.db.exec(`

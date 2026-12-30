@@ -215,8 +215,10 @@ class Gateway {
   tryFlush() {
     try {
       this.flush();
+      return true;
     } catch (err) {
       this.audit('storage.write_failed', { error: String(err.message).slice(0, 255) });
+      return false;
     }
   }
 
@@ -271,8 +273,7 @@ class Gateway {
     run('payouts', () => this.runDuePayouts(nowMs));
     for (const session of this.checkoutSessions.values()) this.refreshSession(session);
     this.pruneEvents(nowMs);
-    this.tryFlush();
-    await this.deliverDueWebhooks();
+    if (this.tryFlush()) await this.deliverDueWebhooks();
     this.tryFlush();
   }
 
@@ -732,10 +733,11 @@ class Gateway {
       idemKey = `${merchant.id}:${idempotencyKey}`;
       // The CVC is left out so no derivative of it is retained after
       // authorization (PCI-DSS Req. 3.3.1).
-      requestHash = this.vault.hmac(JSON.stringify(params, (key, value) =>
-        key === 'cvc'
-          ? undefined
-          : value && typeof value === 'object' && !Array.isArray(value)
+      const request = params.card && typeof params.card === 'object' && !Array.isArray(params.card)
+        ? { ...params, card: { ...params.card, cvc: undefined } }
+        : params;
+      requestHash = this.vault.hmac(JSON.stringify(request, (key, value) =>
+        value && typeof value === 'object' && !Array.isArray(value)
           ? Object.fromEntries(Object.keys(value).sort().map((name) => [name, value[name]]))
           : value,
       ));
@@ -857,6 +859,10 @@ class Gateway {
   }
 
   authorizePayment(payment) {
+    if (card.isExpired(payment.card.expMonth, payment.card.expYear, this.now())) {
+      this.declinePayment(payment, 'expired_card');
+      return;
+    }
     const decision = this.authorizeWithNetwork(payment);
     if (!decision.approved) {
       this.declinePayment(payment, decision.code);
