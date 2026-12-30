@@ -746,7 +746,7 @@ class Gateway {
         if (previous.requestHash !== requestHash) {
           throw new GatewayError(409, 'idempotency_conflict', 'Idempotency-Key was reused with different parameters.');
         }
-        return this.publicPayment(this.payments.get(previous.paymentId));
+        return this.getPayment(merchant, previous.paymentId);
       }
     }
 

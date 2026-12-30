@@ -199,6 +199,24 @@ test('uncaptured authorizations are voided when the hold expires', (t) => {
   assert.throws(() => new Gateway({ authorizationHoldMs: 0 }), /hold period/);
 });
 
+test('idempotent replays refresh expired holds and challenges', (t) => {
+  const { gateway, merchant, clock } = setup(t, { authorizationHoldMs: 2 * HOUR });
+  const issued = issue(gateway);
+  const holdParams = { amount: 20000, currency: 'USD', card: issued.card, capture: false };
+  const hold = gateway.createPayment(merchant, holdParams, { idempotencyKey: 'hold' });
+  const challengeParams = { amount: 100, currency: 'USD', card: testCard('4000000000003220') };
+  const challenge = gateway.createPayment(merchant, challengeParams, { idempotencyKey: 'challenge' });
+  clock.ms += 15 * 60 * 1000;
+  const expiredChallenge = gateway.createPayment(merchant, challengeParams, { idempotencyKey: 'challenge' });
+  assert.deepEqual([expiredChallenge.id, expiredChallenge.status, expiredChallenge.failureCode],
+    [challenge.id, 'declined', 'authentication_expired']);
+  clock.ms = Date.parse(hold.expiresAt);
+  const expiredHold = gateway.createPayment(merchant, holdParams, { idempotencyKey: 'hold' });
+  assert.deepEqual([expiredHold.id, expiredHold.status, expiredHold.voidReason], [hold.id, 'voided', 'expired']);
+  assert.equal(gateway.getCard(issued.id).available, 50000);
+  assert.equal(gateway.listPayments(merchant).length, 2);
+});
+
 // ---- API keys ----------------------------------------------------------
 
 test('API keys can be scoped, rotated with a grace period and revoked', (t) => {
