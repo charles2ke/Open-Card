@@ -264,3 +264,55 @@ test('a cancellation setting waits when an unpaid invoice blocks an overdue rene
   assert.equal(current.cancelAtPeriodEnd, false);
   assert.equal(gateway.invoices.get(sub.openInvoiceId).status, 'open');
 });
+
+test('resuming bills the periods that started before the pause, but not paused time', (t) => {
+  const clock = { now: new Date('2030-01-01T12:00:00.000Z') };
+  const gateway = new Gateway({ now: () => new Date(clock.now) });
+  t.after(() => gateway.close());
+  const advance = (days) => { clock.now = new Date(clock.now.getTime() + days * 24 * 60 * 60 * 1000); };
+
+  const { merchant: { id } } = gateway.createMerchant({ name: 'Shop' });
+  const merchant = gateway.merchants.get(id);
+  const monthly = createSubscription(gateway, merchant, '4000000000009995');
+  const sub = gateway.createSubscription(merchant, {
+    customer: monthly.customerId, paymentMethod: monthly.paymentMethodId, amount: 1000, currency: 'USD', interval: 'day',
+  });
+  const starts = () => [...gateway.invoices.values()].filter((i) => i.subscriptionId === sub.id)
+    .map((i) => i.periodStart.slice(5, 13));
+
+  advance(2.5);
+  gateway.pauseSubscription(merchant, sub.id); // the catch-up retry is declined
+  advance(10);
+  gateway.resumeSubscription(merchant, sub.id); // declined again
+  advance(0.5);
+  gateway.pauseSubscription(merchant, sub.id);
+  advance(10);
+
+  const token = gateway.createToken({ number: '4242424242424242', expMonth: 12, expYear: 2033, cvc: '123' });
+  const method = gateway.attachPaymentMethod(merchant, sub.customerId, { token: token.id });
+  gateway.updateSubscription(merchant, sub.id, { paymentMethod: method.id });
+  const resumed = gateway.resumeSubscription(merchant, sub.id);
+
+  // Three periods before the first pause, one between the pauses, one from the last resume.
+  assert.deepEqual(starts(), ['01-01T12', '01-02T12', '01-03T12', '01-14T00', '01-24T12']);
+  assert.equal(resumed.status, 'active');
+  assert.equal(resumed.currentPeriodEnd, '2030-01-25T12:00:00.000Z');
+  assert.equal(resumed.pausedAt, undefined);
+  assert.equal(resumed.pauses, undefined);
+});
+
+test('a period that would start at the moment of a pause is not billed', (t) => {
+  const { gateway, merchant, sub, advance, invoices } = dailySubscription(t);
+  const good = sub.paymentMethodId;
+  const declinedToken = gateway.createToken({ number: '4000000000009995', expMonth: 12, expYear: 2033, cvc: '123' });
+  const declined = gateway.attachPaymentMethod(merchant, sub.customerId, { token: declinedToken.id });
+  gateway.updateSubscription(merchant, sub.id, { paymentMethod: declined.id });
+
+  advance(2); // the second period is unpaid and ends right now
+  gateway.pauseSubscription(merchant, sub.id);
+  advance(10);
+  gateway.updateSubscription(merchant, sub.id, { paymentMethod: good });
+  gateway.resumeSubscription(merchant, sub.id);
+
+  assert.deepEqual(invoices().map((i) => i.periodStart.slice(5, 10)), ['01-01', '01-02', '01-13']);
+});

@@ -161,7 +161,7 @@ module.exports = {
         { metadata: true });
     },
 
-    publicSubscription({ billingAnchor, periodsBilled, ...subscription }) {
+    publicSubscription({ billingAnchor, periodsBilled, pausedAt, pauses, ...subscription }) {
       return { object: 'subscription', ...subscription, metadata: { ...subscription.metadata } };
     },
 
@@ -239,12 +239,14 @@ module.exports = {
       const subscription = this.requireSubscription(merchant, subscriptionId, statuses);
       this.catchUpBilling(merchant, subscription, statuses);
       subscription.status = 'paused';
+      subscription.pausedAt = this.now().toISOString();
       this.subscriptionEvent('subscription.updated', subscription);
       return this.publicSubscription(subscription);
     },
 
     // Paused time is not billed: if the paid period or trial ended meanwhile, a
-    // new period starts now. An unpaid invoice is retried immediately.
+    // new period starts now. Periods that had already started before the pause
+    // are still billed. An unpaid invoice is retried immediately.
     resumeSubscription(merchant, subscriptionId) {
       const subscription = this.requireSubscription(merchant, subscriptionId, ['paused']);
       const nowIso = this.now().toISOString();
@@ -254,10 +256,11 @@ module.exports = {
         invoice.nextAttemptAt = nowIso;
         this.save('invoices', invoice);
       }
-      if (subscription.currentPeriodEnd <= nowIso) {
-        subscription.currentPeriodEnd = nowIso;
-        subscription.billingAnchor = nowIso;
-        subscription.periodsBilled = 0;
+      if (subscription.currentPeriodEnd < subscription.pausedAt) {
+        // Billing was behind when paused: startPeriod() skips this interval once it gets there.
+        subscription.pauses = [...subscription.pauses || [], { from: subscription.pausedAt, to: nowIso }];
+      } else if (subscription.currentPeriodEnd <= nowIso) {
+        this.restartPeriods(subscription, nowIso);
       }
       this.subscriptionEvent('subscription.updated', subscription);
       this.billSubscription(subscription);
@@ -309,7 +312,19 @@ module.exports = {
       }
     },
 
+    // Makes the next period start at the given time.
+    restartPeriods(subscription, startIso) {
+      subscription.currentPeriodEnd = startIso;
+      subscription.billingAnchor = startIso;
+      subscription.periodsBilled = 0;
+    },
+
     startPeriod(subscription, nowIso) {
+      // A period that would start during an earlier pause starts when it ended instead.
+      while (subscription.pauses?.length && subscription.currentPeriodEnd >= subscription.pauses[0].from) {
+        const { to } = subscription.pauses.shift();
+        if (subscription.currentPeriodEnd < to) this.restartPeriods(subscription, to);
+      }
       const { billingAnchor, interval, intervalCount } = subscription;
       subscription.periodsBilled += 1;
       subscription.currentPeriodStart = subscription.currentPeriodEnd;
