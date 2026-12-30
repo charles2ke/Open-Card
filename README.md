@@ -1,4 +1,6 @@
 # Open-Card
+
+[![Sponsor](https://img.shields.io/badge/Sponsor-charles2ke-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/charles2ke)
 Payment Gateway
 
 Open-Card is an open-source payment gateway and card network, modelled on
