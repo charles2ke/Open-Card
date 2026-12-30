@@ -141,3 +141,32 @@ test('a price change is rejected once an overdue period-end cancellation applies
   assert.equal(canceled.status, 'canceled');
   assert.equal(canceled.amount, 1000);
 });
+
+test('a replacement payment method is used for retries that are due during a price change', (t) => {
+  const clock = { now: new Date('2030-01-01T12:00:00.000Z') };
+  const gateway = new Gateway({ now: () => new Date(clock.now) });
+  t.after(() => gateway.close());
+
+  const { merchant: { id } } = gateway.createMerchant({ name: 'Shop' });
+  const merchant = gateway.merchants.get(id);
+  const sub = createSubscription(gateway, merchant, '4000000000009995');
+  const record = gateway.subscriptions.get(sub.id);
+  for (const days of [1, 3]) {
+    clock.now = new Date(clock.now.getTime() + days * 24 * 60 * 60 * 1000);
+    gateway.billSubscription(record);
+  }
+  const invoice = gateway.invoices.get(sub.openInvoiceId);
+  assert.equal(invoice.attempts.length, 3);
+
+  const token = gateway.createToken({ number: '4242424242424242', expMonth: 12, expYear: 2033, cvc: '123' });
+  const replacement = gateway.attachPaymentMethod(merchant, sub.customerId, { token: token.id });
+  clock.now = new Date(invoice.nextAttemptAt);
+  const updated = gateway.updateSubscription(merchant, sub.id, { amount: 2000, paymentMethod: replacement.id });
+
+  assert.equal(updated.status, 'active');
+  assert.equal(updated.paymentMethodId, replacement.id);
+  assert.equal(updated.amount, 2000);
+  assert.equal(invoice.status, 'paid');
+  assert.equal(invoice.amount, 1000);
+  assert.equal(invoice.attempts.length, 4);
+});

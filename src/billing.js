@@ -191,6 +191,11 @@ module.exports = {
         : this.subscriptionPaymentMethod(merchant, subscription.customerId, paymentMethod);
       const applyProration = optionalBoolean(prorate, 'prorate', true);
       const cancelLater = optionalBoolean(cancelAtPeriodEnd, 'cancelAtPeriodEnd', subscription.cancelAtPeriodEnd);
+      // A replacement payment method applies at once, including to retries that are due.
+      if (method) {
+        subscription.paymentMethodId = method.id;
+        this.save('subscriptions', subscription);
+      }
       // Bill what is already due at the old price first, as the scheduler would have.
       // Billing them can cancel the subscription, so its status is checked again.
       if (newAmount !== subscription.amount) {
@@ -207,7 +212,6 @@ module.exports = {
         subscription.prorationBalance += Math.sign(adjustment) * Math.round(Math.abs(adjustment));
       }
       subscription.amount = newAmount;
-      if (method) subscription.paymentMethodId = method.id;
       subscription.cancelAtPeriodEnd = cancelLater;
       this.subscriptionEvent('subscription.updated', subscription);
       return this.publicSubscription(subscription);
