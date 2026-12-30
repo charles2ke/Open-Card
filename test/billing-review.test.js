@@ -102,3 +102,42 @@ test('opposite half-period price changes cancel after symmetric proration roundi
   assert.equal(gateway.updateSubscription(merchant, sub.id, { amount: 1001 }).prorationBalance, 1);
   assert.equal(gateway.updateSubscription(merchant, sub.id, { amount: 1000 }).prorationBalance, 0);
 });
+
+test('a price change bills overdue periods at the old price first', async (t) => {
+  const clock = { now: new Date('2030-01-01T12:00:00.000Z') };
+  const gateway = new Gateway({ now: () => new Date(clock.now) });
+  t.after(() => gateway.close());
+
+  const { merchant: { id } } = gateway.createMerchant({ name: 'Shop' });
+  const merchant = gateway.merchants.get(id);
+  const monthly = createSubscription(gateway, merchant, '4242424242424242');
+  const daily = gateway.createSubscription(merchant, {
+    customer: monthly.customerId, paymentMethod: monthly.paymentMethodId, amount: 1000, currency: 'USD', interval: 'day',
+  });
+  const amounts = () => gateway.listInvoices(merchant, { subscription: daily.id }).data.map((i) => i.amount).sort();
+
+  clock.now = new Date(clock.now.getTime() + 2.5 * 24 * 60 * 60 * 1000);
+  const updated = gateway.updateSubscription(merchant, daily.id, { amount: 2000 });
+  assert.deepEqual(amounts(), [1000, 1000, 1000]);
+  assert.equal(updated.prorationBalance, 500);
+
+  await gateway.runDueJobs();
+  assert.deepEqual(amounts(), [1000, 1000, 1000]);
+});
+
+test('a price change is rejected once an overdue period-end cancellation applies', (t) => {
+  const clock = { now: new Date('2030-01-31T12:00:00.000Z') };
+  const gateway = new Gateway({ now: () => new Date(clock.now) });
+  t.after(() => gateway.close());
+
+  const { merchant: { id } } = gateway.createMerchant({ name: 'Shop' });
+  const merchant = gateway.merchants.get(id);
+  const sub = createSubscription(gateway, merchant, '4242424242424242');
+  gateway.cancelSubscription(merchant, sub.id, { atPeriodEnd: true });
+
+  clock.now = new Date(sub.currentPeriodEnd);
+  assert.throws(() => gateway.updateSubscription(merchant, sub.id, { amount: 2000 }), { code: 'invalid_state' });
+  const canceled = gateway.getSubscription(merchant, sub.id);
+  assert.equal(canceled.status, 'canceled');
+  assert.equal(canceled.amount, 1000);
+});

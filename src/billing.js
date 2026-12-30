@@ -184,12 +184,19 @@ module.exports = {
     // Changes the price or payment method. A price change is prorated over the
     // rest of the paid period and settled on the next invoice.
     updateSubscription(merchant, subscriptionId, { amount, paymentMethod, prorate, cancelAtPeriodEnd } = {}) {
-      const subscription = this.requireSubscription(merchant, subscriptionId, ['trialing', 'active', 'past_due', 'paused']);
+      const statuses = ['trialing', 'active', 'past_due', 'paused'];
+      const subscription = this.requireSubscription(merchant, subscriptionId, statuses);
       const newAmount = amount === undefined ? subscription.amount : requireAmount(amount);
       const method = paymentMethod === undefined ? null
         : this.subscriptionPaymentMethod(merchant, subscription.customerId, paymentMethod);
       const applyProration = optionalBoolean(prorate, 'prorate', true);
       const cancelLater = optionalBoolean(cancelAtPeriodEnd, 'cancelAtPeriodEnd', subscription.cancelAtPeriodEnd);
+      // Bill what is already due at the old price first, as the scheduler would have.
+      // Billing them can cancel the subscription, so its status is checked again.
+      if (newAmount !== subscription.amount) {
+        this.billSubscription(subscription);
+        this.requireSubscription(merchant, subscriptionId, statuses);
+      }
       const paidPeriod = subscription.status === 'active'
         || (subscription.status === 'paused' && subscription.periodsBilled > 0 && !subscription.openInvoiceId);
       if (applyProration && paidPeriod) {
