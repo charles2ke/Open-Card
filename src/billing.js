@@ -196,12 +196,8 @@ module.exports = {
         subscription.paymentMethodId = method.id;
         this.save('subscriptions', subscription);
       }
-      // Bill what is already due at the old price first, as the scheduler would have.
-      // Billing them can cancel the subscription, so its status is checked again.
-      if (newAmount !== subscription.amount) {
-        this.billSubscription(subscription);
-        this.requireSubscription(merchant, subscriptionId, statuses);
-      }
+      // Bill what is already due at the old price first.
+      if (newAmount !== subscription.amount) this.catchUpBilling(merchant, subscription, statuses);
       const paidPeriod = subscription.status === 'active'
         || (subscription.status === 'paused' && subscription.periodsBilled > 0 && !subscription.openInvoiceId);
       if (applyProration && paidPeriod) {
@@ -217,9 +213,25 @@ module.exports = {
       return this.publicSubscription(subscription);
     },
 
+    // Bills what is already due, as the scheduler would have, before a change
+    // that affects it. The change is rejected if billing cancels the
+    // subscription or needs another run to catch up.
+    catchUpBilling(merchant, subscription, statuses) {
+      this.billSubscription(subscription);
+      this.requireSubscription(merchant, subscription.id, statuses);
+      if (subscription.status === 'paused') return;
+      const invoice = subscription.openInvoiceId && this.invoices.get(subscription.openInvoiceId);
+      const dueAt = invoice ? invoice.nextAttemptAt : subscription.currentPeriodEnd;
+      if (dueAt <= this.now().toISOString()) {
+        throw new GatewayError(409, 'invalid_state', 'Overdue billing is still being processed. Try again.');
+      }
+    },
+
     // Stops billing (including dunning) until the subscription is resumed.
     pauseSubscription(merchant, subscriptionId) {
-      const subscription = this.requireSubscription(merchant, subscriptionId, ['trialing', 'active', 'past_due']);
+      const statuses = ['trialing', 'active', 'past_due'];
+      const subscription = this.requireSubscription(merchant, subscriptionId, statuses);
+      this.catchUpBilling(merchant, subscription, statuses);
       subscription.status = 'paused';
       this.subscriptionEvent('subscription.updated', subscription);
       return this.publicSubscription(subscription);

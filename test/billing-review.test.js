@@ -170,3 +170,45 @@ test('a replacement payment method is used for retries that are due during a pri
   assert.equal(invoice.amount, 1000);
   assert.equal(invoice.attempts.length, 4);
 });
+
+function dailySubscription(t) {
+  const clock = { now: new Date('2030-01-01T12:00:00.000Z') };
+  const gateway = new Gateway({ now: () => new Date(clock.now) });
+  t.after(() => gateway.close());
+
+  const { merchant: { id } } = gateway.createMerchant({ name: 'Shop' });
+  const merchant = gateway.merchants.get(id);
+  const monthly = createSubscription(gateway, merchant, '4242424242424242');
+  const sub = gateway.createSubscription(merchant, {
+    customer: monthly.customerId, paymentMethod: monthly.paymentMethodId, amount: 1000, currency: 'USD', interval: 'day',
+  });
+  const advance = (days) => { clock.now = new Date(clock.now.getTime() + days * 24 * 60 * 60 * 1000); };
+  const invoices = () => [...gateway.invoices.values()].filter((i) => i.subscriptionId === sub.id);
+  return { gateway, merchant, sub, advance, invoices };
+}
+
+test('pausing bills periods that are already overdue', (t) => {
+  const { gateway, merchant, sub, advance, invoices } = dailySubscription(t);
+  advance(2.5);
+  assert.equal(gateway.pauseSubscription(merchant, sub.id).status, 'paused');
+  gateway.resumeSubscription(merchant, sub.id);
+  assert.deepEqual(invoices().map((i) => i.amount), [1000, 1000, 1000]);
+});
+
+for (const change of ['price change', 'pause']) {
+  test(`a ${change} waits until a long billing backlog is caught up`, (t) => {
+    const { gateway, merchant, sub, advance, invoices } = dailySubscription(t);
+    const apply = change === 'pause'
+      ? () => gateway.pauseSubscription(merchant, sub.id)
+      : () => gateway.updateSubscription(merchant, sub.id, { amount: 2000 });
+    advance(502.5);
+
+    assert.throws(apply, { code: 'invalid_state' });
+    assert.equal(gateway.getSubscription(merchant, sub.id).amount, 1000);
+    assert.equal(gateway.getSubscription(merchant, sub.id).status, 'active');
+
+    apply();
+    assert.equal(invoices().length, 503);
+    assert.ok(invoices().every((i) => i.amount === 1000 && i.status === 'paid'));
+  });
+}

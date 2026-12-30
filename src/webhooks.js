@@ -24,6 +24,7 @@ const RETRY_BASE_MS = 10 * 1000;
 const RETRY_FACTOR = 4;
 const MAX_ATTEMPTS = 6;
 const MAX_CONCURRENT_DELIVERIES = 20;
+const MAX_CONCURRENT_DELIVERIES_PER_MERCHANT = 5; // so one slow receiver cannot take every slot
 const MAX_ENDPOINTS = 16;
 const EVENT_RETENTION_MS = 30 * DAY_MS;
 const DELIVERY_TIMEOUT_MS = 10 * 1000;
@@ -348,9 +349,14 @@ module.exports = {
     async deliverDueWebhooks() {
       const nowMs = this.now().getTime();
       const due = [];
+      const inFlight = new Map(); // deliveries in flight by merchant
+      const count = ({ merchantId }) => inFlight.set(merchantId, (inFlight.get(merchantId) || 0) + 1);
+      this.deliveriesInFlight.forEach(count);
       for (const delivery of this.pendingDeliveries) {
         if (this.deliveriesInFlight.size >= MAX_CONCURRENT_DELIVERIES) break;
         if (this.deliveriesInFlight.has(delivery) || Date.parse(delivery.nextAttemptAt) > nowMs) continue;
+        if (inFlight.get(delivery.merchantId) >= MAX_CONCURRENT_DELIVERIES_PER_MERCHANT) continue;
+        count(delivery);
         this.deliveriesInFlight.add(delivery);
         due.push(this.attemptDelivery(delivery).finally(() => this.deliveriesInFlight.delete(delivery)));
       }
