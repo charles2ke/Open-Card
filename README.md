@@ -299,6 +299,8 @@ Finish it on that page or, in automated tests, with
 with `authentication_failed`; one that is not answered within 15 minutes
 declines it with `authentication_expired`. Charges with `offSession: true` that
 need a challenge are declined with `authentication_required`.
+For hosted checkout sessions, authentication must also finish before the
+session's 24-hour expiry; an expired session cannot be completed by a challenge.
 
 ### Webhooks
 

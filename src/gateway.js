@@ -920,6 +920,11 @@ class Gateway {
   // Completes a pending challenge with the simulated cardholder's answer.
   authenticate3ds(payment, { outcome } = {}) {
     oneOf(outcome, 'outcome', ['succeeded', 'failed']);
+    const session = this.checkoutSessions.get(payment.checkoutSessionId);
+    if (payment.status === 'requires_action' && session && this.refreshSession(session).status !== 'open') {
+      payment.threeDSecure.status = 'expired';
+      this.declinePayment(payment, 'authentication_expired');
+    }
     if (payment.status !== 'requires_action') {
       throw new GatewayError(409, 'invalid_state', `Cannot authenticate a payment with status "${payment.status}".`);
     }

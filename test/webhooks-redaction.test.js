@@ -54,6 +54,37 @@ test('redaction preserves generated identifiers and does not redact ordinary lon
   assert.doesNotMatch(eventJson, /4242424242424242/);
 });
 
+test('redaction preserves generated challenge and checkout URLs but redacts merchant URLs', () => {
+  const gateway = new Gateway({ publicUrl: 'https://pay.example.com' });
+  const { merchant } = gateway.createMerchant({ name: 'Shop' });
+  const challengeId = '3ds_4242424242424242aaaaaaaa';
+  const challengeUrl = gateway.nextAction({
+    status: 'requires_action',
+    threeDSecure: { challengeId },
+  }).url;
+  const challengeEvent = gateway.emit(merchant.id, 'payment.requires_action', {
+    description: 'https://shop.example/order/4242424242424242',
+    nextAction: { type: 'three_d_secure_challenge', url: challengeUrl },
+  });
+
+  const checkoutId = 'cs_4242424242424242aaaaaaaa';
+  const checkout = gateway.publicCheckoutSession({
+    id: checkoutId,
+    merchantId: merchant.id,
+    metadata: { url: 'https://shop.example/order/4242424242424242' },
+    status: 'open',
+    paymentId: null,
+    expiresAt: '2030-01-02T00:00:00.000Z',
+    createdAt: '2030-01-01T00:00:00.000Z',
+  });
+  const checkoutEvent = gateway.emit(merchant.id, 'checkout.session.completed', checkout);
+
+  assert.equal(challengeEvent.data.object.nextAction.url, challengeUrl);
+  assert.equal(checkoutEvent.data.object.url, `https://pay.example.com/pay/${checkoutId}`);
+  assert.equal(challengeEvent.data.object.description, 'https://shop.example/order/424242******4242');
+  assert.equal(checkoutEvent.data.object.metadata.url, 'https://shop.example/order/424242******4242');
+});
+
 test('arbitrary identifier-like free text is redacted', () => {
   const { gateway, merchant } = setup();
 

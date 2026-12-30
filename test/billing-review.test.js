@@ -86,3 +86,19 @@ test('period-end cancellation does not overwrite an earlier payment failure canc
   assert.deepEqual(gateway.getSubscription(merchant, sub.id), canceled);
   assert.equal(canceledEvents(), 1);
 });
+
+test('opposite half-period price changes cancel after symmetric proration rounding', (t) => {
+  const clock = { now: new Date('2030-01-31T12:00:00.000Z') };
+  const gateway = new Gateway({ now: () => new Date(clock.now) });
+  t.after(() => gateway.close());
+
+  const { merchant: { id } } = gateway.createMerchant({ name: 'Shop' });
+  const merchant = gateway.merchants.get(id);
+  const sub = createSubscription(gateway, merchant, '4242424242424242');
+  const periodStart = Date.parse(sub.currentPeriodStart);
+  const periodEnd = Date.parse(sub.currentPeriodEnd);
+  clock.now = new Date(periodStart + (periodEnd - periodStart) / 2);
+
+  assert.equal(gateway.updateSubscription(merchant, sub.id, { amount: 1001 }).prorationBalance, 1);
+  assert.equal(gateway.updateSubscription(merchant, sub.id, { amount: 1000 }).prorationBalance, 0);
+});

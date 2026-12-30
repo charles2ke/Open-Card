@@ -196,7 +196,8 @@ module.exports = {
         const start = Date.parse(subscription.currentPeriodStart);
         const end = Date.parse(subscription.currentPeriodEnd);
         const remaining = Math.max(0, end - this.now().getTime()) / (end - start);
-        subscription.prorationBalance += Math.round((newAmount - subscription.amount) * remaining);
+        const adjustment = (newAmount - subscription.amount) * remaining;
+        subscription.prorationBalance += Math.sign(adjustment) * Math.round(Math.abs(adjustment));
       }
       subscription.amount = newAmount;
       if (method) subscription.paymentMethodId = method.id;

@@ -169,6 +169,13 @@ function isGeneratedIdentifier(value) {
     && /^(?:[A-Za-z][A-Za-z0-9]*_[0-9a-f]{24})$/.test(value);
 }
 
+function isGeneratedHostedUrl(value, publicUrl) {
+  if (typeof value !== 'string' || typeof publicUrl !== 'string') return false;
+  const prefix = `${publicUrl}/`;
+  if (!value.startsWith(prefix)) return false;
+  return /^(?:3ds\/3ds_[0-9a-f]{24}|pay\/(?:cs|plink)_[0-9a-f]{24})$/.test(value.slice(prefix.length));
+}
+
 function redactDigitRuns(value) {
   let output = '';
   let index = 0;
@@ -193,16 +200,17 @@ function redactDigitRuns(value) {
 
 // Masks card-like numbers that a merchant put in free text such as a
 // description or metadata, so events never carry a full card number.
-function redactCardNumbers(value, fieldName = null, preserveIdentifiers = false) {
+function redactCardNumbers(value, fieldName = null, preserveIdentifiers = false, publicUrl = null) {
   if (typeof value === 'string') {
     if (preserveIdentifiers && isIdentifierField(fieldName) && isGeneratedIdentifier(value)) return value;
+    if (preserveIdentifiers && fieldName === 'url' && isGeneratedHostedUrl(value, publicUrl)) return value;
     return redactDigitRuns(value);
   }
-  if (Array.isArray(value)) return value.map((item) => redactCardNumbers(item, fieldName, preserveIdentifiers));
+  if (Array.isArray(value)) return value.map((item) => redactCardNumbers(item, fieldName, preserveIdentifiers, publicUrl));
   if (value && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [
       redactDigitRuns(key),
-      redactCardNumbers(item, key, key === 'metadata' ? false : preserveIdentifiers),
+      redactCardNumbers(item, key, key === 'metadata' ? false : preserveIdentifiers, publicUrl),
     ]));
   }
   return value;
@@ -223,7 +231,7 @@ module.exports = {
         merchantId,
         type,
         createdAt: this.now().toISOString(),
-        data: { object: redactCardNumbers(object, null, true) },
+        data: { object: redactCardNumbers(object, null, true, this.publicUrl) },
       };
       this.save('events', event);
       for (const endpoint of this.webhookEndpoints.values()) {

@@ -128,12 +128,15 @@ module.exports = {
       if (session ? session.status !== 'open' : !link.active) {
         throw new GatewayError(409, 'invalid_state', 'This checkout can no longer be paid.');
       }
+      this.expireAuthorizations();
       if (session && session.attempts >= MAX_SESSION_ATTEMPTS) {
-        session.status = 'expired';
-        this.save('checkoutSessions', session);
+        const previous = session.paymentId && this.payments.get(session.paymentId);
+        if (!previous || previous.status !== 'requires_action') {
+          session.status = 'expired';
+          this.save('checkoutSessions', session);
+        }
         throw new GatewayError(409, 'invalid_state', 'This checkout can no longer be paid.');
       }
-      this.expireAuthorizations();
       const merchant = this.merchants.get(offer.merchantId);
       const source = this.resolveSource({ card: details });
       if (session) {
@@ -174,7 +177,7 @@ module.exports = {
     // Completes the session once its payment has been authorized.
     completeSession(payment) {
       const session = this.checkoutSessions.get(payment.checkoutSessionId);
-      if (!session || session.status === 'complete') return;
+      if (!session || session.status !== 'open') return;
       session.status = 'complete';
       session.paymentId = payment.id;
       this.save('checkoutSessions', session);
