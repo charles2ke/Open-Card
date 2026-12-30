@@ -349,7 +349,8 @@ once. Periods that started before the pause are still billed; paused time is
 not. A price change is prorated on the next invoice unless `prorate` is
 `false`. Pausing and changes to price or period-end cancellation first process
 what is already due; if that takes more than one run, the request returns `409`
-and can be repeated.
+and can be repeated. A price change also returns `409` if an unpaid invoice
+blocks a renewal that started before the change or before a pause.
 
 ### Settlement, fees and payouts
 

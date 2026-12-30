@@ -316,3 +316,51 @@ test('a period that would start at the moment of a pause is not billed', (t) => 
 
   assert.deepEqual(invoices().map((i) => i.periodStart.slice(5, 10)), ['01-01', '01-02', '01-13']);
 });
+
+for (const state of ['active', 'paused', 'resumed']) {
+  test(`a price change waits for unpaid pre-pause renewals while ${state}`, (t) => {
+    const { gateway, merchant, sub, advance, invoices } = dailySubscription(t);
+    const token = gateway.createToken({ number: '4000000000009995', expMonth: 12, expYear: 2033, cvc: '123' });
+    const declined = gateway.attachPaymentMethod(merchant, sub.customerId, { token: token.id });
+    gateway.updateSubscription(merchant, sub.id, { paymentMethod: declined.id });
+    advance(2.5);
+    if (state !== 'active') {
+      gateway.pauseSubscription(merchant, sub.id);
+      advance(10);
+      if (state === 'resumed') gateway.resumeSubscription(merchant, sub.id);
+    }
+
+    assert.throws(() => gateway.updateSubscription(merchant, sub.id, { amount: 2000 }),
+      { code: 'invalid_state' });
+    assert.equal(gateway.getSubscription(merchant, sub.id).amount, 1000);
+    gateway.updateSubscription(merchant, sub.id, { paymentMethod: sub.paymentMethodId });
+    if (state === 'paused') gateway.resumeSubscription(merchant, sub.id);
+    else {
+      const current = gateway.getSubscription(merchant, sub.id);
+      advance((Date.parse(gateway.invoices.get(current.openInvoiceId).nextAttemptAt)
+        - Date.parse(invoices().at(-1).attempts.at(-1).at)) / 86400000);
+      gateway.billSubscription(gateway.subscriptions.get(sub.id));
+    }
+    assert.deepEqual(invoices().slice(0, 3).map((invoice) => invoice.amount), [1000, 1000, 1000]);
+    assert.equal(gateway.updateSubscription(merchant, sub.id, { amount: 2000 }).amount, 2000);
+  });
+}
+
+test('a price change is allowed when only paused time has elapsed', (t) => {
+  const { gateway, merchant, sub, advance } = dailySubscription(t);
+  advance(0.5);
+  gateway.pauseSubscription(merchant, sub.id);
+  advance(10);
+  assert.equal(gateway.updateSubscription(merchant, sub.id, { amount: 2000 }).amount, 2000);
+});
+
+test('a price change is allowed when the next renewal starts exactly at a pause', (t) => {
+  const { gateway, merchant, sub, advance } = dailySubscription(t);
+  const token = gateway.createToken({ number: '4000000000009995', expMonth: 12, expYear: 2033, cvc: '123' });
+  const declined = gateway.attachPaymentMethod(merchant, sub.customerId, { token: token.id });
+  gateway.updateSubscription(merchant, sub.id, { paymentMethod: declined.id });
+  advance(2);
+  gateway.pauseSubscription(merchant, sub.id);
+  advance(10);
+  assert.equal(gateway.updateSubscription(merchant, sub.id, { amount: 2000 }).amount, 2000);
+});

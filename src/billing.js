@@ -200,6 +200,19 @@ module.exports = {
       if (newAmount !== subscription.amount || cancelLater !== subscription.cancelAtPeriodEnd) {
         this.catchUpBilling(merchant, subscription, statuses);
       }
+      if (newAmount !== subscription.amount && (subscription.openInvoiceId || subscription.status === 'paused')) {
+        let nextStart = subscription.currentPeriodEnd;
+        for (const pause of subscription.pauses || []) {
+          if (nextStart < pause.from) break;
+          if (nextStart < pause.to) nextStart = pause.to;
+        }
+        const blocked = subscription.status === 'paused'
+          ? subscription.pausedAt && nextStart < subscription.pausedAt
+          : nextStart <= this.now().toISOString();
+        if (blocked) {
+          throw new GatewayError(409, 'invalid_state', 'Overdue billing is still being processed. Try again.');
+        }
+      }
       if (cancelLater !== subscription.cancelAtPeriodEnd && subscription.status !== 'paused'
         && subscription.openInvoiceId && subscription.currentPeriodEnd <= this.now().toISOString()) {
         throw new GatewayError(409, 'invalid_state', 'Overdue billing is still being processed. Try again.');
