@@ -10,6 +10,7 @@ const { Gateway, GatewayError } = require('./gateway');
 const MAX_BODY_BYTES = 64 * 1024;
 const HEADERS_TIMEOUT_MS = 10 * 1000;
 const REQUEST_TIMEOUT_MS = 30 * 1000;
+const SHUTDOWN_TIMEOUT_MS = 30 * 1000;
 const MAX_HEADERS_COUNT = 100;
 const DEFAULT_RATE_LIMIT = 300; // API requests per source address per window
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
@@ -252,6 +253,27 @@ function createServer({
   return server;
 }
 
+function installShutdownHandlers(server, processObject = process) {
+  let shuttingDown = false;
+  const sockets = new Set();
+  server.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+  });
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const deadline = setTimeout(() => {
+      server.closeAllConnections();
+      for (const socket of sockets) socket.destroy();
+    }, SHUTDOWN_TIMEOUT_MS);
+    deadline.unref();
+    server.close(() => clearTimeout(deadline));
+  };
+  processObject.on('SIGINT', shutdown);
+  processObject.on('SIGTERM', shutdown);
+}
+
 if (require.main === module) {
   const port = Number(process.env.PORT) || 3000;
   const host = process.env.HOST || '127.0.0.1';
@@ -271,7 +293,9 @@ if (require.main === module) {
     ? [] : process.env.OPEN_CARD_TRUSTED_PROXIES.split(',').map((address) => address.trim());
   const rateLimit = process.env.OPEN_CARD_RATE_LIMIT === undefined ? undefined
     : /^\d{1,9}$/.test(process.env.OPEN_CARD_RATE_LIMIT) ? Number(process.env.OPEN_CARD_RATE_LIMIT) : NaN;
-  createServer({ gateway, tls, trustProxy, trustedProxies, rateLimit }).listen(port, host, () => {
+  const server = createServer({ gateway, tls, trustProxy, trustedProxies, rateLimit });
+  installShutdownHandlers(server);
+  server.listen(port, host, () => {
     console.log(`Open-Card gateway (sandbox) listening on ${tls ? 'https' : 'http'}://${host}:${port}`);
     if (!gateway.issuerKeyHash) {
       console.warn('Warning: OPEN_CARD_ISSUER_KEY is not set; card administration endpoints are unauthenticated.');
@@ -279,4 +303,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { createServer };
+module.exports = { createServer, installShutdownHandlers };

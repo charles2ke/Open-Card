@@ -3,11 +3,13 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const { execFileSync, spawnSync } = require('node:child_process');
+const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const https = require('node:https');
-const { createServer } = require('../src/server');
+const net = require('node:net');
+const { createServer, installShutdownHandlers } = require('../src/server');
 const { Gateway } = require('../src/gateway');
 
 let server;
@@ -47,6 +49,61 @@ test('health check and checkout page', async () => {
   assert.equal(page.headers.get('x-content-type-options'), 'nosniff');
   assert.match(page.headers.get('content-security-policy'), /default-src 'self'/);
   assert.match(page.headers.get('strict-transport-security'), /max-age=\d+/);
+});
+
+test('repeated SIGINT and SIGTERM initiate graceful shutdown only once', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const signals = new EventEmitter();
+  let closeCount = 0;
+  let forceCloseCount = 0;
+  installShutdownHandlers({
+    on: () => {},
+    close: (callback) => { closeCount += 1; callback(); },
+    closeAllConnections: () => { forceCloseCount += 1; },
+  }, signals);
+
+  signals.emit('SIGTERM');
+  signals.emit('SIGTERM');
+  signals.emit('SIGINT');
+  signals.emit('SIGINT');
+
+  assert.equal(closeCount, 1);
+  assert.equal(signals.listenerCount('SIGTERM'), 1);
+  assert.equal(signals.listenerCount('SIGINT'), 1);
+  t.mock.timers.tick(30000);
+  assert.equal(forceCloseCount, 0);
+});
+
+test('shutdown closes stalled requests after the drain deadline', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const srv = createServer();
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const signals = new EventEmitter();
+  installShutdownHandlers(srv, signals);
+  const requestReceived = new Promise((resolve) => srv.once('request', resolve));
+  const socket = net.connect(srv.address().port, '127.0.0.1');
+  t.after(() => {
+    socket.destroy();
+    srv.closeAllConnections();
+    srv.close();
+  });
+  const socketClosed = new Promise((resolve, reject) => {
+    socket.once('close', resolve);
+    socket.once('error', reject);
+  });
+  socket.write('POST /v1/merchants HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{');
+  const request = await requestReceived;
+  const serverSocket = request.socket;
+  signals.emit('SIGTERM');
+  signals.emit('SIGTERM');
+  signals.emit('SIGINT');
+  signals.emit('SIGINT');
+  t.mock.timers.tick(29999);
+  assert.equal(serverSocket.destroyed, false);
+  t.mock.timers.tick(1);
+  assert.equal(serverSocket.destroyed, true);
+  await socketClosed;
+  assert.equal(socket.destroyed, true);
 });
 
 test('slow clients are timed out', () => {
@@ -239,17 +296,14 @@ test('serves HTTPS with TLS 1.2 or later when a certificate is provided', async 
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const keyFile = path.join(dir, 'key.pem');
   const certFile = path.join(dir, 'cert.pem');
-  try {
-    execFileSync('openssl', [
-      'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', keyFile, '-out', certFile,
-      '-days', '1', '-subj', '/CN=localhost',
-    ], { stdio: 'ignore' });
-  } catch {
-    t.skip('openssl is not available');
-    return;
-  }
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', keyFile, '-out', certFile,
+    '-days', '1', '-subj', '/CN=localhost',
+  ], { stdio: ['ignore', 'ignore', 'pipe'] });
   const cert = fs.readFileSync(certFile);
   const srv = createServer({ tls: { key: fs.readFileSync(keyFile), cert } });
+  const signals = new EventEmitter();
+  installShutdownHandlers(srv, signals);
   await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => srv.close(resolve)));
   assert.ok(srv instanceof https.Server);
@@ -264,6 +318,24 @@ test('serves HTTPS with TLS 1.2 or later when a certificate is provided', async 
   assert.equal(ok.status, 200);
   assert.deepEqual(JSON.parse(ok.data), { status: 'ok' });
   await assert.rejects(request({ checkServerIdentity: () => undefined, maxVersion: 'TLSv1.1', minVersion: 'TLSv1' }));
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const accepted = new Promise((resolve) => srv.once('connection', resolve));
+  const socket = net.connect(srv.address().port, '127.0.0.1');
+  t.after(() => socket.destroy());
+  const socketClosed = new Promise((resolve, reject) => {
+    socket.once('close', resolve);
+    socket.once('error', reject);
+  });
+  const serverSocket = await accepted;
+  const serverClosed = new Promise((resolve) => srv.once('close', resolve));
+  signals.emit('SIGTERM');
+  t.mock.timers.tick(29999);
+  assert.equal(serverSocket.destroyed, false);
+  t.mock.timers.tick(1);
+  assert.equal(serverSocket.destroyed, true);
+  await Promise.all([socketClosed, serverClosed]);
+  assert.equal(socket.destroyed, true);
 });
 
 test('responses include cross-origin isolation headers and limit header count', async () => {
