@@ -6,9 +6,12 @@ const { execFileSync, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const http = require('node:http');
 const https = require('node:https');
 const { createServer } = require('../src/server');
 const { Gateway } = require('../src/gateway');
+const { routes } = require('../src/routes');
+const { verifyWebhookSignature } = require('../src/webhooks');
 
 let server;
 let baseUrl;
@@ -313,4 +316,89 @@ test('API requests are rate limited per client address', async () => {
   });
   assert.throws(() => createServer({ rateLimit: -1 }), /rateLimit/);
   assert.throws(() => createServer({ rateLimit: NaN }), /rateLimit/);
+});
+
+test('OpenAPI document describes every route', async () => {
+  const { status, data } = await call('GET', '/openapi.json');
+  assert.equal(status, 200);
+  assert.equal(data.openapi, '3.1.0');
+  const operations = Object.entries(data.paths).flatMap(([path, methods]) =>
+    Object.entries(methods).map(([method, operation]) => ({ path, method, operation })));
+  assert.equal(operations.length, routes.length);
+  assert.equal(new Set(operations.map(({ operation }) => operation.operationId)).size, operations.length);
+  for (const { path, method, operation } of operations) {
+    const pathParameters = (operation.parameters || []).filter((p) => p.in === 'path').map((p) => p.name);
+    assert.deepEqual(pathParameters, path.includes('{id}') ? ['id'] : [], path);
+    // Everything that is not public rejects requests without a key; card
+    // administration is open while no issuer key is configured.
+    if (operation.security.some((s) => s.merchantKey)) {
+      const res = await call(method.toUpperCase(), path.replace('{id}', 'x_1'), method === 'post' ? { body: {} } : {});
+      assert.ok([401, 429].includes(res.status), `${method} ${path}: ${res.status}`);
+    }
+  }
+  const refs = JSON.stringify(data).match(/#\/components\/schemas\/\w+/g);
+  for (const ref of refs) assert.ok(data.components.schemas[ref.split('/').pop()], ref);
+});
+
+test('restricted keys, paging, deletion and CSV work over HTTP', async (t) => {
+  const own = createServer({ jobIntervalMs: 0 });
+  await new Promise((resolve) => own.listen(0, '127.0.0.1', resolve));
+  t.after(() => own.close());
+  const url = `http://127.0.0.1:${own.address().port}`;
+  const request = async (method, path, key, body) => {
+    const res = await fetch(url + path, {
+      method,
+      headers: { ...(key ? { Authorization: ['Bearer', key].join(' ') } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      body: body && JSON.stringify(body),
+    });
+    const text = await res.text();
+    return { status: res.status, type: res.headers.get('content-type'), data: text.startsWith('{') ? JSON.parse(text) : text };
+  };
+  const { data: { apiKey } } = await request('POST', '/v1/merchants', null, { name: 'Shop' });
+  const readOnly = (await request('POST', '/v1/api_keys', apiKey, { scopes: ['payments:read'] })).data;
+  const card = { number: '4000000000003220', expMonth: 12, expYear: 2040, cvc: '123' };
+  const payment = await request('POST', '/v1/payments', apiKey, { amount: 500, currency: 'USD', card, metadata: { orderId: '1' } });
+  assert.deepEqual([payment.status, payment.data.status], [201, 'requires_action']);
+  assert.equal((await request('POST', '/v1/payments', readOnly.apiKey, {})).data.error.code, 'insufficient_scope');
+  assert.equal((await request('GET', '/v1/payments?metadata.orderId=1&limit=1', readOnly.apiKey)).data.data.length, 1);
+  assert.equal((await request('GET', '/v1/payments?page=2', readOnly.apiKey)).status, 400);
+
+  const challenge = new URL(payment.data.nextAction.url, url).pathname;
+  const page = await request('GET', challenge);
+  assert.deepEqual([page.status, page.type], [200, 'text/html; charset=utf-8']);
+  const failed = await request('POST', `/v1/challenges/${challenge.split('/').pop()}`, null, { outcome: 'failed' });
+  assert.deepEqual([failed.status, failed.data.status], [402, 'declined']);
+  for (const file of ['/pay/cs_1', '/pay.js', '/challenge.js']) assert.equal((await request('GET', file)).status, 200, file);
+
+  const rule = await request('POST', '/v1/risk_rules', apiKey, { action: 'block', conditions: { countries: ['FR'] } });
+  assert.equal((await request('DELETE', `/v1/risk_rules/${rule.data.id}`, apiKey)).data.deleted, true);
+  const report = await request('GET', '/v1/reports/reconciliation', apiKey);
+  assert.deepEqual([report.status, report.type], [200, 'text/csv; charset=utf-8']);
+  assert.match(report.data, /^id,type,/);
+});
+
+test('the server delivers signed webhooks on its own', async (t) => {
+  let received;
+  const delivered = new Promise((resolve) => { received = resolve; });
+  const receiver = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      res.end('ok');
+      received({ body, signature: req.headers['open-card-signature'] });
+    });
+  });
+  await new Promise((resolve) => receiver.listen(0, '127.0.0.1', resolve));
+  const gateway = new Gateway({ allowPrivateWebhooks: true });
+  const own = createServer({ gateway, jobIntervalMs: 20 });
+  await new Promise((resolve) => own.listen(0, '127.0.0.1', resolve));
+  t.after(() => { own.close(); receiver.close(); });
+  const { merchant } = gateway.createMerchant({ name: 'Shop' });
+  const { secret } = gateway.createWebhookEndpoint(merchant, { url: `http://127.0.0.1:${receiver.address().port}/` });
+  gateway.createPayment(merchant, {
+    amount: 500, currency: 'USD', capture: false, card: { number: '4242424242424242', expMonth: 12, expYear: 2040, cvc: '123' },
+  });
+  const { body, signature } = await delivered;
+  assert.ok(verifyWebhookSignature(body, signature, secret));
+  assert.equal(JSON.parse(body).type, 'payment.authorized');
 });

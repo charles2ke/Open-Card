@@ -43,13 +43,17 @@
       $('result-amount').textContent = '-';
       $('result-auth').textContent = '-';
       $('refund-btn').hidden = true;
+      $('result-action').hidden = true;
       return;
     }
+    const waiting = payment.status === 'requires_action';
     const approved = payment.status !== 'declined';
-    el.textContent = approved
+    $('result-action').hidden = !waiting;
+    if (waiting) $('result-challenge').href = payment.nextAction.url;
+    el.textContent = waiting ? 'Waiting for 3-D Secure verification' : approved
       ? `Approved \u2014 ${payment.status.replace('_', ' ')}`
       : `Declined \u2014 ${payment.failureMessage}`;
-    el.className = approved ? 'status ok' : 'status bad';
+    el.className = waiting ? 'status' : approved ? 'status ok' : 'status bad';
     $('result-id').textContent = payment.id;
     $('result-card').textContent = `${payment.card.brand} \u2022\u2022\u2022\u2022 ${payment.card.last4}`;
     $('result-amount').textContent =
@@ -58,6 +62,20 @@
     $('result-auth').textContent = payment.authorizationCode || '-';
     state.paymentId = payment.id;
     $('refund-btn').hidden = !(payment.status === 'captured' || payment.status === 'partially_refunded');
+  }
+
+  // Follows a payment until the cardholder has answered the challenge.
+  async function waitForChallenge(paymentId, apiKey) {
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      if (state.apiKey !== apiKey || state.paymentId !== paymentId) return;
+      const { status, data } = await api('GET', `/v1/payments/${encodeURIComponent(paymentId)}`, undefined, apiKey);
+      if (state.apiKey !== apiKey || state.paymentId !== paymentId) return;
+      if (status === 200 && data.status === 'requires_action') continue;
+      showPayment(status, data);
+      await refreshCard();
+      return;
+    }
   }
 
   $('number').addEventListener('input', (e) => {
@@ -119,6 +137,7 @@
       if (state.apiKey !== apiKey) return;
       showPayment(payment.status, payment.data);
       await refreshCard();
+      if (payment.data.status === 'requires_action') waitForChallenge(payment.data.id, apiKey).catch(() => {});
     } finally {
       $('pay-btn').disabled = false;
     }

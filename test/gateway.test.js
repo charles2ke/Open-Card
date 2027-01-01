@@ -387,12 +387,26 @@ test('audit sink failures do not interrupt payments or idempotent retries', () =
 
 test('idempotency canonicalizes objects inside arrays without changing array order', () => {
   const { gateway, merchant, cardDetails } = setup();
-  const params = { amount: 100, currency: 'USD', card: cardDetails, metadata: [{ b: 2, a: 1 }, 'x'] };
+  const params = { amount: 100, currency: 'USD', card: cardDetails, tags: [{ b: 2, a: 1 }, 'x'] };
   const first = gateway.createPayment(merchant, params, { idempotencyKey: 'nested' });
-  const reordered = { ...params, metadata: [{ a: 1, b: 2 }, 'x'] };
+  const reordered = { ...params, tags: [{ a: 1, b: 2 }, 'x'] };
   assert.equal(gateway.createPayment(merchant, reordered, { idempotencyKey: 'nested' }).id, first.id);
   assertGatewayError(
-    () => gateway.createPayment(merchant, { ...reordered, metadata: ['x', { a: 1, b: 2 }] }, { idempotencyKey: 'nested' }),
+    () => gateway.createPayment(merchant, { ...reordered, tags: ['x', { a: 1, b: 2 }] }, { idempotencyKey: 'nested' }),
+    409,
+    'idempotency_conflict',
+  );
+});
+
+test('idempotency compares metadata named cvc without retaining the card CVC', () => {
+  const { gateway, merchant, cardDetails } = setup();
+  const params = { amount: 100, currency: 'USD', card: cardDetails, metadata: { cvc: 'order-a' } };
+  const payment = gateway.createPayment(merchant, params, { idempotencyKey: 'metadata-cvc' });
+  assert.equal(gateway.createPayment(merchant, {
+    ...params, card: { ...cardDetails, cvc: '999' },
+  }, { idempotencyKey: 'metadata-cvc' }).id, payment.id);
+  assertGatewayError(
+    () => gateway.createPayment(merchant, { ...params, metadata: { cvc: 'order-b' } }, { idempotencyKey: 'metadata-cvc' }),
     409,
     'idempotency_conflict',
   );
