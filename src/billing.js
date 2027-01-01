@@ -285,6 +285,20 @@ module.exports = {
       if (optionalBoolean(atPeriodEnd, 'atPeriodEnd', false)) {
         return this.updateSubscription(merchant, subscriptionId, { cancelAtPeriodEnd: true });
       }
+      this.billSubscription(subscription);
+      if (subscription.status === 'canceled') return this.publicSubscription(subscription);
+      let nextStart = subscription.currentPeriodEnd;
+      for (const pause of subscription.pauses || []) {
+        if (nextStart < pause.from) break;
+        if (nextStart < pause.to) nextStart = pause.to;
+      }
+      const overdue = subscription.status === 'paused'
+        ? subscription.pausedAt && nextStart < subscription.pausedAt
+        : nextStart <= this.now().toISOString();
+      const invoice = subscription.openInvoiceId && this.invoices.get(subscription.openInvoiceId);
+      if (overdue || (subscription.status !== 'paused' && invoice && invoice.nextAttemptAt <= this.now().toISOString())) {
+        throw new GatewayError(409, 'invalid_state', 'Overdue billing is still being processed. Try again.');
+      }
       this.endSubscription(subscription, 'requested', 'void');
       return this.publicSubscription(subscription);
     },

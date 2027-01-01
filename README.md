@@ -351,6 +351,10 @@ not. A price change is prorated on the next invoice unless `prorate` is
 what is already due; if that takes more than one run, the request returns `409`
 and can be repeated. A price change also returns `409` if an unpaid invoice
 blocks a renewal that started before the change or before a pause.
+Immediate cancellation also processes due billing first and returns `409` if
+an unpaid invoice or the per-run limit blocks an already-started renewal.
+Paused billing and retries remain stopped; resume to process a pre-pause backlog.
+An open invoice is otherwise voided on cancellation.
 
 ### Settlement, fees and payouts
 

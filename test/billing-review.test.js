@@ -195,6 +195,95 @@ test('pausing bills periods that are already overdue', (t) => {
   assert.deepEqual(invoices().map((i) => i.amount), [1000, 1000, 1000]);
 });
 
+test('immediate cancellation bills elapsed periods before ending the subscription', async (t) => {
+  for (const runScheduler of [false, true]) {
+    const { gateway, merchant, sub, advance, invoices } = dailySubscription(t);
+    advance(2.5);
+    if (runScheduler) await gateway.runDueJobs();
+    const canceled = gateway.cancelSubscription(merchant, sub.id);
+    assert.equal(canceled.status, 'canceled');
+    assert.equal(canceled.cancellationReason, 'requested');
+    assert.deepEqual(invoices().map((i) => [i.amount, i.status]),
+      [[1000, 'paid'], [1000, 'paid'], [1000, 'paid']]);
+  }
+});
+
+test('immediate cancellation waits for a long billing backlog', (t) => {
+  const { gateway, merchant, sub, advance, invoices } = dailySubscription(t);
+  advance(502.5);
+  assert.throws(() => gateway.cancelSubscription(merchant, sub.id), { code: 'invalid_state' });
+  assert.equal(gateway.getSubscription(merchant, sub.id).status, 'active');
+  assert.equal(gateway.cancelSubscription(merchant, sub.id).status, 'canceled');
+  assert.equal(invoices().length, 503);
+  assert.ok(invoices().every((invoice) => invoice.status === 'paid' && invoice.amount === 1000));
+});
+
+test('immediate cancellation does not void an invoice created at the catch-up limit', (t) => {
+  const { gateway, merchant, sub, advance, invoices } = dailySubscription(t);
+  const token = gateway.createToken({ number: '4000000000009995', expMonth: 12, expYear: 2033, cvc: '123' });
+  const declined = gateway.attachPaymentMethod(merchant, sub.customerId, { token: token.id });
+  gateway.updateSubscription(merchant, sub.id, { paymentMethod: declined.id });
+  advance(1);
+  gateway.billSubscription(gateway.subscriptions.get(sub.id));
+  gateway.updateSubscription(merchant, sub.id, { paymentMethod: sub.paymentMethodId });
+  advance(500.5);
+
+  assert.throws(() => gateway.cancelSubscription(merchant, sub.id), { code: 'invalid_state' });
+  assert.equal(invoices().at(-1).status, 'open');
+  assert.equal(invoices().at(-1).attempts.length, 0);
+  assert.equal(gateway.cancelSubscription(merchant, sub.id).status, 'canceled');
+  assert.equal(invoices().length, 502);
+  assert.ok(invoices().every((invoice) => invoice.status === 'paid'));
+});
+
+for (const paused of [false, true]) {
+  test(`immediate cancellation waits for blocked renewals while ${paused ? 'paused' : 'past due'}`, (t) => {
+    const { gateway, merchant, sub, advance, invoices } = dailySubscription(t);
+    const token = gateway.createToken({ number: '4000000000009995', expMonth: 12, expYear: 2033, cvc: '123' });
+    const declined = gateway.attachPaymentMethod(merchant, sub.customerId, { token: token.id });
+    gateway.updateSubscription(merchant, sub.id, { paymentMethod: declined.id });
+    advance(2.5);
+    if (paused) gateway.pauseSubscription(merchant, sub.id);
+    assert.throws(() => gateway.cancelSubscription(merchant, sub.id), { code: 'invalid_state' });
+    const invoice = invoices().at(-1);
+    assert.equal(invoice.status, 'open');
+    assert.equal(invoice.attempts.length, 1);
+    if (paused) {
+      advance(10);
+      assert.throws(() => gateway.cancelSubscription(merchant, sub.id), { code: 'invalid_state' });
+      assert.equal(invoice.attempts.length, 1);
+    }
+    gateway.updateSubscription(merchant, sub.id, { paymentMethod: sub.paymentMethodId });
+    if (paused) gateway.resumeSubscription(merchant, sub.id);
+    else advance(1);
+    assert.equal(gateway.cancelSubscription(merchant, sub.id).status, 'canceled');
+    assert.deepEqual(invoices().slice(0, 3).map((i) => [i.amount, i.status]),
+      [[1000, 'paid'], [1000, 'paid'], [1000, 'paid']]);
+  });
+}
+
+test('immediate cancellation voids an open invoice when no renewal is blocked', (t) => {
+  const clock = { now: new Date('2030-01-01T12:00:00.000Z') };
+  const gateway = new Gateway({ now: () => new Date(clock.now) });
+  t.after(() => gateway.close());
+  const merchant = gateway.merchants.get(gateway.createMerchant({ name: 'Shop' }).merchant.id);
+  const sub = createSubscription(gateway, merchant, '4000000000009995');
+  const invoice = gateway.invoices.get(sub.openInvoiceId);
+  gateway.pauseSubscription(merchant, sub.id);
+  clock.now = new Date('2030-01-10T12:00:00.000Z');
+  assert.equal(gateway.cancelSubscription(merchant, sub.id).status, 'canceled');
+  assert.equal(invoice.status, 'void');
+  assert.equal(invoice.attempts.length, 1);
+});
+
+test('immediate cancellation preserves a due period-end cancellation', (t) => {
+  const { gateway, merchant, sub, advance, invoices } = dailySubscription(t);
+  gateway.cancelSubscription(merchant, sub.id, { atPeriodEnd: true });
+  advance(1);
+  assert.equal(gateway.cancelSubscription(merchant, sub.id).status, 'canceled');
+  assert.equal(invoices().length, 1);
+});
+
 for (const change of ['price change', 'pause']) {
   test(`a ${change} waits until a long billing backlog is caught up`, (t) => {
     const { gateway, merchant, sub, advance, invoices } = dailySubscription(t);
